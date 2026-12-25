@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-# GemLatch 托盘：状态监视 + 启动/停止 GemLatch（网关 + ngrok 隧道）
+# GemLatch 托盘：状态监视 + 启动/停止 GemLatch（网关 + ngrok 隧道）与 Desktop Commander Remote
 # 状态来源：127.0.0.1:<Port>/health 与 ngrok 的 4040 API
 # 启停走 scripts\start.ps1 / stop.ps1，在本进程内用 runspace 跑（不拉子进程，
 # 因为部分环境的安全策略会拦截 Start-Process 拉起 powershell.exe）
@@ -65,13 +65,15 @@ function Get-Config {
     if ([string]::IsNullOrWhiteSpace($ws)) { $ws = Split-Path -Parent $repo }
 
     $cfg = [ordered]@{
-        RepoRoot     = $repo
-        Workspace    = $ws
-        Port         = 13006
-        NgrokApiPort = 4040
-        NgrokDomain  = ''
-        AutoStart    = $true
-        PollMs       = 4000
+        RepoRoot                  = $repo
+        Workspace                 = $ws
+        Port                      = 13006
+        NgrokApiPort              = 4040
+        NgrokDomain               = ''
+        AutoStart                 = $true
+        DesktopCommanderAutoStart = $true
+        DesktopCommanderPackage   = '@wonderwhy-er/desktop-commander@latest'
+        PollMs                    = 4000
     }
 
     if (Test-Path -LiteralPath $ConfigPath) {
@@ -103,6 +105,14 @@ $script:StartAttempts  = 0
 $script:LastAttempt    = $null
 $script:SuppressAuto   = $false
 $script:GraceUntil     = $null
+
+$script:DcState         = 'offline'
+$script:DcStartAttempts = 0
+$script:DcLastAttempt   = $null
+$script:DcSuppressAuto  = $false
+$script:DcGraceUntil    = $null
+$script:DcStdoutLog     = Join-Path $script:Cfg.RepoRoot '.runtime\desktop-commander.stdout.log'
+$script:DcStderrLog     = Join-Path $script:Cfg.RepoRoot '.runtime\desktop-commander.stderr.log'
 
 # ---- 探测 ----
 function Test-Health {
@@ -140,6 +150,27 @@ function Get-GatewayProcesses {
     try { $list = @(Get-CimInstance Win32_Process -Filter "Name = 'gemlatch.exe'" -ErrorAction Stop) } catch { }
     if ($list.Count -eq 0) { $list = @(Get-Process -Name 'gemlatch' -ErrorAction SilentlyContinue) }
     return $list
+}
+
+function Get-DesktopCommanderProcesses {
+    try {
+        return @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction Stop |
+            Where-Object { [string]$_.CommandLine -match '(?i)desktop-commander' })
+    } catch {
+        return @()
+    }
+}
+
+function Get-DesktopCommanderState {
+    param($Procs)
+    $list = @($Procs)
+    if ($list.Count -eq 0) { return 'offline' }
+    foreach ($p in $list) {
+        if ([string]$p.CommandLine -match '(?i)desktop-commander[\\/]dist[\\/]index\.js') {
+            return 'running'
+        }
+    }
+    return 'starting'
 }
 
 # ---- 脚本执行（进程内 runspace，不拉子进程）----
@@ -236,9 +267,81 @@ function Stop-GemLatch {
     }
 }
 
+function Start-DesktopCommander {
+    $existing = @(Get-DesktopCommanderProcesses)
+    if ($existing.Count -gt 0) {
+        Write-Log 'dc start skipped: already running'
+        return $false
+    }
+
+    $nodeCmd = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $nodeCmd) {
+        Write-Log 'dc start aborted: node.exe not found in PATH'
+        return $false
+    }
+    $nodeExe = $nodeCmd.Source
+    $npxCli  = Join-Path (Split-Path -Parent $nodeExe) 'node_modules\npm\bin\npx-cli.js'
+    if (-not (Test-Path -LiteralPath $npxCli -PathType Leaf)) {
+        Write-Log ('dc start aborted: {0} not found' -f $npxCli)
+        return $false
+    }
+
+    $runtimeDir = Join-Path $script:Cfg.RepoRoot '.runtime'
+    try { New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null } catch { }
+    $script:DcStdoutLog = Join-Path $runtimeDir 'desktop-commander.stdout.log'
+    $script:DcStderrLog = Join-Path $runtimeDir 'desktop-commander.stderr.log'
+
+    $pkg = [string]$script:Cfg.DesktopCommanderPackage
+    if ([string]::IsNullOrWhiteSpace($pkg)) { $pkg = '@wonderwhy-er/desktop-commander@latest' }
+    $workDir = [string]$script:Cfg.Workspace
+    if (-not (Test-Path -LiteralPath $workDir -PathType Container)) { $workDir = $script:Cfg.RepoRoot }
+
+    try {
+        $proc = Start-Process -FilePath $nodeExe `
+            -ArgumentList @("""$npxCli""", '--yes', $pkg, 'remote') `
+            -WorkingDirectory $workDir `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $script:DcStdoutLog `
+            -RedirectStandardError $script:DcStderrLog `
+            -PassThru
+        $script:DcStartAttempts++
+        $script:DcLastAttempt = Get-Date
+        $script:DcGraceUntil  = (Get-Date).AddSeconds(25)
+        Write-Log ('dc start launched (attempt {0}, pid={1}, pkg={2})' -f $script:DcStartAttempts, $proc.Id, $pkg)
+        return $true
+    } catch {
+        Write-Log ('dc start error: {0}' -f $_.Exception.Message)
+        return $false
+    }
+}
+
+function Stop-DesktopCommander {
+    $procs = @(Get-DesktopCommanderProcesses)
+    if ($procs.Count -eq 0) {
+        Write-Log 'dc stop: no running processes'
+        return $true
+    }
+    $stopped = 0
+    foreach ($p in $procs) {
+        try {
+            Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction Stop
+            $stopped++
+        } catch { }
+    }
+    Write-Log ('dc stop: terminated {0}/{1} process(es)' -f $stopped, $procs.Count)
+    return $true
+}
+
 # ---- 图标 ----
-# 图标是生成物（不入库）：首次运行且缺 ico 时用同目录的 render-icons.ps1 现场渲一套
-$iconNames = @('gemlatch-online.ico', 'gemlatch-local.ico', 'gemlatch-alert.ico', 'gemlatch-offline.ico')
+# 双状态图标是生成物（不入库）：左半 GemLatch（四芒星），右半 Desktop Commander（>）
+$glIconKeys = @('online', 'local', 'alert', 'offline')
+$dcIconKeys = @('on', 'starting', 'off')
+$iconNames = @()
+foreach ($gk in $glIconKeys) {
+    foreach ($dk in $dcIconKeys) {
+        $iconNames += ("gemlatch-{0}-{1}.ico" -f $gk, $dk)
+    }
+}
 $missingIcons = @($iconNames | Where-Object { -not (Test-Path -LiteralPath (Join-Path $AppDir $_)) })
 $renderer = Join-Path $AppDir 'render-icons.ps1'
 if ($missingIcons.Count -gt 0 -and (Test-Path -LiteralPath $renderer)) {
@@ -287,17 +390,27 @@ function Get-StateIcon {
     return New-FallbackIcon -Inner $Inner -Ring $Ring
 }
 
-$icoOnline  = Get-StateIcon -FileName 'gemlatch-online.ico'  -Inner '#22C55E' -Ring '#14532D'
-$icoLocal   = Get-StateIcon -FileName 'gemlatch-local.ico'   -Inner '#F59E0B' -Ring '#78350F'
-$icoAlert   = Get-StateIcon -FileName 'gemlatch-alert.ico'   -Inner '#EF4444' -Ring '#7F1D1D'
-$icoOffline = Get-StateIcon -FileName 'gemlatch-offline.ico' -Inner '#CBD5E1' -Ring '#334155'
+$fallbackColors = @{
+    online  = @('#22C55E', '#14532D')
+    local   = @('#F59E0B', '#78350F')
+    alert   = @('#EF4444', '#7F1D1D')
+    offline = @('#CBD5E1', '#334155')
+}
+$script:Icons = @{}
+foreach ($gk in $glIconKeys) {
+    foreach ($dk in $dcIconKeys) {
+        $fn = "gemlatch-{0}-{1}.ico" -f $gk, $dk
+        $fc = $fallbackColors[$gk]
+        $script:Icons["$gk-$dk"] = Get-StateIcon -FileName $fn -Inner $fc[0] -Ring $fc[1]
+    }
+}
 
 try {
     $lines = @(
         "time      = $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
         "smallIcon = $([System.Windows.Forms.SystemInformation]::SmallIconSize.Width)px"
     )
-    foreach ($k in $script:IconSource.Keys) { $lines += ("{0} = {1}" -f $k, $script:IconSource[$k]) }
+    foreach ($k in ($script:IconSource.Keys | Sort-Object)) { $lines += ("{0} = {1}" -f $k, $script:IconSource[$k]) }
     $lines | Set-Content -Path $CheckFile -Encoding UTF8
 } catch { }
 
@@ -305,7 +418,7 @@ try {
 $context = [System.Windows.Forms.ApplicationContext]::new()
 
 $notify = [System.Windows.Forms.NotifyIcon]::new()
-$notify.Icon    = $icoOffline
+$notify.Icon    = $script:Icons['offline-off']
 $notify.Text    = 'GemLatch：检测中'
 $notify.Visible = $true
 
@@ -316,6 +429,8 @@ $miStatus    = [System.Windows.Forms.ToolStripMenuItem]::new('状态：检测中
 $miStatus.Enabled = $false
 $miHealth    = [System.Windows.Forms.ToolStripMenuItem]::new('gemlatch：检测中')
 $miHealth.Enabled = $false
+$miDcHealth  = [System.Windows.Forms.ToolStripMenuItem]::new('Desktop Commander：检测中')
+$miDcHealth.Enabled = $false
 $miMcp       = [System.Windows.Forms.ToolStripMenuItem]::new('复制私密 MCP URL')
 $miUrl       = [System.Windows.Forms.ToolStripMenuItem]::new('复制公网地址')
 $miPanel     = [System.Windows.Forms.ToolStripMenuItem]::new('打开 ngrok 面板 (127.0.0.1:4040)')
@@ -323,6 +438,11 @@ $miSep1      = [System.Windows.Forms.ToolStripSeparator]::new()
 $miStart     = [System.Windows.Forms.ToolStripMenuItem]::new('启动 GemLatch（网关 + 隧道）')
 $miStop      = [System.Windows.Forms.ToolStripMenuItem]::new('停止 GemLatch')
 $miRestart   = [System.Windows.Forms.ToolStripMenuItem]::new('重启 GemLatch')
+$miSepDc     = [System.Windows.Forms.ToolStripSeparator]::new()
+$miDcStart   = [System.Windows.Forms.ToolStripMenuItem]::new('启动 Desktop Commander')
+$miDcStop    = [System.Windows.Forms.ToolStripMenuItem]::new('停止 Desktop Commander')
+$miDcRestart = [System.Windows.Forms.ToolStripMenuItem]::new('重启 Desktop Commander')
+$miDcLog     = [System.Windows.Forms.ToolStripMenuItem]::new('查看 Desktop Commander 日志')
 $miSep2      = [System.Windows.Forms.ToolStripSeparator]::new()
 $miWorkspace = [System.Windows.Forms.ToolStripMenuItem]::new('打开工作区文件夹')
 $miRepo      = [System.Windows.Forms.ToolStripMenuItem]::new('打开 gemlatch 文件夹')
@@ -331,7 +451,7 @@ $miSep3      = [System.Windows.Forms.ToolStripSeparator]::new()
 $miRefresh   = [System.Windows.Forms.ToolStripMenuItem]::new('立即刷新')
 $miReload    = [System.Windows.Forms.ToolStripMenuItem]::new('重新加载配置')
 $miAuto      = [System.Windows.Forms.ToolStripMenuItem]::new('开机自动启动（托盘）')
-$miExit      = [System.Windows.Forms.ToolStripMenuItem]::new('退出（GemLatch 继续运行）')
+$miExit      = [System.Windows.Forms.ToolStripMenuItem]::new('退出（后台服务继续运行）')
 
 # ---- 开机自启：找到指向本脚本的计划任务 ----
 $script:TaskName = $null
@@ -403,6 +523,36 @@ $miRestart.add_Click({
         Update-Ui
     }
 })
+$miDcStart.add_Click({
+    $script:DcSuppressAuto = $false
+    $script:DcStartAttempts = 0
+    if (Start-DesktopCommander) {
+        $notify.ShowBalloonTip(3000, 'Desktop Commander', '正在后台启动 Remote Desktop Commander…', [System.Windows.Forms.ToolTipIcon]::Info)
+    } else {
+        $notify.ShowBalloonTip(4000, 'Desktop Commander 启动失败', '检查 node.exe 与托盘日志。', [System.Windows.Forms.ToolTipIcon]::Error)
+    }
+    Update-Ui
+})
+$miDcStop.add_Click({
+    if ([System.Windows.Forms.MessageBox]::Show('停止 Desktop Commander Remote？', 'Desktop Commander', 'YesNo', 'Warning') -eq 'Yes') {
+        $script:DcSuppressAuto = $true
+        Stop-DesktopCommander | Out-Null
+        Update-Ui
+    }
+})
+$miDcRestart.add_Click({
+    $script:DcSuppressAuto = $false
+    $script:DcStartAttempts = 0
+    Stop-DesktopCommander | Out-Null
+    Start-Sleep -Milliseconds 400
+    Start-DesktopCommander | Out-Null
+    Update-Ui
+})
+$miDcLog.add_Click({
+    if (Test-Path -LiteralPath $script:DcStdoutLog) { Start-Process notepad.exe $script:DcStdoutLog }
+    elseif (Test-Path -LiteralPath $script:DcStderrLog) { Start-Process notepad.exe $script:DcStderrLog }
+    else { Start-Process notepad.exe $StatusLog }
+})
 $miExit.add_Click({
     $notify.Visible = $false
     $notify.Dispose()
@@ -415,8 +565,9 @@ $notify.add_DoubleClick({
 })
 
 $menu.Items.AddRange([System.Windows.Forms.ToolStripItem[]]@(
-    $miStatus, $miHealth, $miMcp, $miUrl, $miPanel, $miSep1,
-    $miStart, $miStop, $miRestart, $miSep2,
+    $miStatus, $miHealth, $miDcHealth, $miMcp, $miUrl, $miPanel, $miSep1,
+    $miStart, $miStop, $miRestart, $miSepDc,
+    $miDcStart, $miDcStop, $miDcRestart, $miDcLog, $miSep2,
     $miWorkspace, $miRepo, $miLog, $miSep3,
     $miRefresh, $miReload, $miAuto, $miExit
 ))
@@ -446,6 +597,9 @@ function Update-Ui {
     $script:Tunnel = Get-TunnelInfo
     $script:McpUrl = Get-McpUrl
     $gw            = @(Get-GatewayProcesses)
+    $dcProcs       = @(Get-DesktopCommanderProcesses)
+    $dcPrev        = $script:DcState
+    $script:DcState = Get-DesktopCommanderState -Procs $dcProcs
     $prev          = $script:State
     $port          = $script:Cfg.Port
 
@@ -460,36 +614,73 @@ function Update-Ui {
 
     $hostPart = ''
     if ($script:Tunnel) { $hostPart = ([string]$script:Tunnel.public_url) -replace '^https?://', '' }
+    $dcTag = switch ($script:DcState) {
+        'running'  { 'DC 运行中' }
+        'starting' { 'DC 启动中' }
+        default    { 'DC 未运行' }
+    }
+
+    $glIconKey = if ($script:State -eq 'starting') { 'local' } else { $script:State }
+    $dcIconKey = switch ($script:DcState) {
+        'running'  { 'on' }
+        'starting' { 'starting' }
+        default    { 'off' }
+    }
+    $pairIcon = $script:Icons["$glIconKey-$dcIconKey"]
+    if (-not $pairIcon) { $pairIcon = $script:Icons['offline-off'] }
+    $notify.Icon = $pairIcon
 
     switch ($script:State) {
         'online' {
-            $tip = 'GemLatch 在线 · ' + $hostPart
+            $tip = "GemLatch 在线 · $dcTag"
             if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-            $notify.Icon   = $icoOnline
             $notify.Text   = $tip
             $miStatus.Text = '状态：正常（网关 + 隧道）'
         }
         'local' {
-            $notify.Icon   = $icoLocal
-            $notify.Text   = 'GemLatch 本地就绪 · 隧道未通'
+            $tip = "GemLatch 仅本地 · $dcTag"
+            if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+            $notify.Text   = $tip
             $miStatus.Text = '状态：仅本地（Gemini 连不上）'
         }
         'alert' {
-            $notify.Icon   = $icoAlert
-            $notify.Text   = '隧道在，但 gemlatch 没响应'
+            $tip = "GemLatch 网关异常 · $dcTag"
+            if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+            $notify.Text   = $tip
             $miStatus.Text = '状态：隧道在，网关没响应'
         }
         'starting' {
-            $notify.Icon   = $icoLocal
-            $notify.Text   = 'GemLatch 启动中…'
+            $tip = "GemLatch 启动中 · $dcTag"
+            if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+            $notify.Text   = $tip
             $miStatus.Text = '状态：启动中…'
         }
         default {
-            $notify.Icon   = $icoOffline
-            $notify.Text   = 'GemLatch 未运行'
+            $tip = "GemLatch 未运行 · $dcTag"
+            if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+            $notify.Text   = $tip
             $miStatus.Text = '状态：未运行'
         }
     }
+
+    switch ($script:DcState) {
+        'running' {
+            $miDcHealth.Text    = "Desktop Commander：运行中（$($dcProcs.Count) 进程）"
+            $miDcHealth.Enabled = $true
+        }
+        'starting' {
+            $miDcHealth.Text    = 'Desktop Commander：启动中…'
+            $miDcHealth.Enabled = $false
+        }
+        default {
+            $miDcHealth.Text    = 'Desktop Commander：未运行'
+            $miDcHealth.Enabled = $false
+        }
+    }
+    $miDcStart.Enabled   = ($script:DcState -eq 'offline')
+    $miDcStop.Enabled    = ($script:DcState -ne 'offline')
+    $miDcRestart.Enabled = $true
+    $miDcLog.Enabled     = (Test-Path -LiteralPath $script:DcStdoutLog) -or (Test-Path -LiteralPath $script:DcStderrLog)
 
     if ($script:Health) {
         $miHealth.Text    = "gemlatch 127.0.0.1:$port：ok（$($script:Health.tools) 工具 / v$($script:Health.version)）"
@@ -535,10 +726,26 @@ function Update-Ui {
         if ($script:LastAttempt) { $canStart = ((Get-Date) - $script:LastAttempt).TotalSeconds -ge 45 }
         if ($canStart) { Start-GemLatch | Out-Null }
     }
+
+    $dcQuiet = $false
+    if ($script:DcGraceUntil -and (Get-Date) -lt $script:DcGraceUntil) { $dcQuiet = $true }
+    if ($dcPrev -ne $script:DcState) {
+        Write-Log ('dc state {0} -> {1} (procs={2})' -f $dcPrev, $script:DcState, $dcProcs.Count)
+        switch ($script:DcState) {
+            'running' { $notify.ShowBalloonTip(3000, 'Desktop Commander 已运行', 'Remote Desktop Commander 已就绪。', [System.Windows.Forms.ToolTipIcon]::Info) }
+            'offline' { if (-not $dcQuiet -and $dcPrev -eq 'running') { $notify.ShowBalloonTip(3000, 'Desktop Commander 已停止', 'Remote Desktop Commander 进程已退出。', [System.Windows.Forms.ToolTipIcon]::Warning) } }
+        }
+    }
+    if ($script:DcState -eq 'running') { $script:DcStartAttempts = 0 }
+    if ($script:DcState -eq 'offline' -and $script:Cfg.DesktopCommanderAutoStart -and -not $script:DcSuppressAuto -and $script:DcStartAttempts -lt 5) {
+        $canStartDc = $true
+        if ($script:DcLastAttempt) { $canStartDc = ((Get-Date) - $script:DcLastAttempt).TotalSeconds -ge 45 }
+        if ($canStartDc) { Start-DesktopCommander | Out-Null }
+    }
 }
 
 # ---- 启动 ----
-Write-Log ('tray start, repo={0} workspace={1} port={2} autostart={3}' -f $script:Cfg.RepoRoot, $script:Cfg.Workspace, $script:Cfg.Port, $script:Cfg.AutoStart)
+Write-Log ('tray start, repo={0} workspace={1} port={2} autostart={3} dcAutostart={4}' -f $script:Cfg.RepoRoot, $script:Cfg.Workspace, $script:Cfg.Port, $script:Cfg.AutoStart, $script:Cfg.DesktopCommanderAutoStart)
 
 $timer = [System.Windows.Forms.Timer]::new()
 $timer.Interval = [int]$script:Cfg.PollMs
