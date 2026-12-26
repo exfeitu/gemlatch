@@ -11,13 +11,15 @@
 
 ### 1. Prebuilt Releases (Unzip and Run)
 
-Download the matching archive from [GitHub Releases](https://github.com/DicSeek/gemlatch/releases/latest) (each archive contains a single top-level directory) and verify integrity with `SHA256SUMS.txt`:
+Download the matching archive from [GitHub Releases](https://github.com/exfeitu/gemlatch/releases/latest) (each archive contains a single top-level directory) and verify integrity with `SHA256SUMS.txt`:
 
 | Platform | Archive | How to start |
 |---|---|---|
 | Windows (x86_64) | `gemlatch-<version>-windows-x86_64.zip` | Double-click `start.bat` (reuses last workspace or prompts for a path; invokes `scripts\start.ps1` with `-ExecutionPolicy Bypass`) |
 | Linux (x86_64) | `gemlatch-<version>-linux-x86_64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
 | macOS (Apple Silicon) | `gemlatch-<version>-macos-aarch64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
+
+On Windows the optional [tray](../scripts/tray/README.md) uses `scripts/tray/config.json`. To monitor an existing gateway, set its `Port` to the running gateway port before using the controls. The tray defaults to 13006, while `start.bat` defaults to 3006.
 
 Portable & key-file note: manual CLI (`--key-file ./secret.key`, or omitted to default to `secret.key` next to the binary) **auto-generates** a 256-bit key file on first run (`0600` on Linux/macOS); Windows `start.bat` / `scripts/start.ps1` stores generated runtime files under `.runtime/secret.key`. `scripts/start.ps1` (and `start.bat`) defaults to `-Tunnel auto` (prefers `ngrok` if installed, else falls back to `cloudflared`), and also accepts `-Tunnel ngrok` or `-Tunnel cloudflared`.
 
@@ -28,7 +30,7 @@ Portable & key-file note: manual CLI (`--key-file ./secret.key`, or omitted to d
 ### 2. Build from Source (Optional)
 
 ```powershell
-git clone https://github.com/DicSeek/gemlatch.git
+git clone https://github.com/exfeitu/gemlatch.git
 cd gemlatch
 cargo build --release --locked
 ```

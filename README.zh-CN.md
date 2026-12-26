@@ -2,8 +2,8 @@
 
 # GemLatch
 
-[![CI](https://github.com/DicSeek/gemlatch/actions/workflows/ci.yml/badge.svg)](https://github.com/DicSeek/gemlatch/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/DicSeek/gemlatch?sort=semver)](https://github.com/DicSeek/gemlatch/releases/latest)
+[![CI](https://github.com/exfeitu/gemlatch/actions/workflows/ci.yml/badge.svg)](https://github.com/exfeitu/gemlatch/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/exfeitu/gemlatch?sort=semver)](https://github.com/exfeitu/gemlatch/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 让 Claude Code、Cursor 或 Antigravity（反重力）把重活派给 Gemini 网页端，自己等待期 `0` Token 等结果——或通过官方 MCP Developer Mode 直接把 Gemini 网页端变成你的本地 Coding Agent。
@@ -28,7 +28,7 @@ GemLatch 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（
 
 ## 安装
 
-前往 [GitHub Releases](https://github.com/DicSeek/gemlatch/releases/latest) 下载对应平台压缩包，解压后直接运行：
+前往 [GitHub Releases](https://github.com/exfeitu/gemlatch/releases/latest) 下载对应平台压缩包，解压后直接运行：
 
 ```bash
 # Linux / macOS — 首次运行自动生成 ./secret.key（0600 权限）；Windows 解压后可直接双击 start.bat
@@ -36,6 +36,8 @@ GemLatch 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（
 ```
 
 Windows 一键 PowerShell 脚本（`start.ps1` / `stop.ps1` / `rotate-key.ps1`）、源码编译（`Rust 1.96+`）及隧道配置详见 [docs/setup.md](docs/setup.md)。
+
+Windows 压缩包还提供可选的[托盘菜单](scripts/tray/README.md)，可分别查看网关、ngrok 隧道和 Desktop Commander Remote 的状态。托盘默认使用端口 `13006`，启动服务前请确认端口和工作区。
 
 ## 快速开始
 

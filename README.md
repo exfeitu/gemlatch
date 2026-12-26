@@ -2,8 +2,8 @@
 
 # GemLatch
 
-[![CI](https://github.com/DicSeek/gemlatch/actions/workflows/ci.yml/badge.svg)](https://github.com/DicSeek/gemlatch/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/DicSeek/gemlatch?sort=semver)](https://github.com/DicSeek/gemlatch/releases/latest)
+[![CI](https://github.com/exfeitu/gemlatch/actions/workflows/ci.yml/badge.svg)](https://github.com/exfeitu/gemlatch/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/exfeitu/gemlatch?sort=semver)](https://github.com/exfeitu/gemlatch/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 Let Claude Code, Cursor, or Antigravity delegate heavy repo work to Gemini Web while spending `0` host tokens waiting — or use Gemini Web directly as your local Coding Agent via official MCP Developer Mode.
@@ -28,7 +28,7 @@ Google also requires a **public HTTPS Streamable HTTP** endpoint (MCP `2025-03-2
 
 ## Installation
 
-Download the archive for your platform from [GitHub Releases](https://github.com/DicSeek/gemlatch/releases/latest), extract it, and run:
+Download the archive for your platform from [GitHub Releases](https://github.com/exfeitu/gemlatch/releases/latest), extract it, and run:
 
 ```bash
 # Linux / macOS — auto-creates ./secret.key (0600) on first run; Windows users can double-click start.bat
@@ -36,6 +36,8 @@ Download the archive for your platform from [GitHub Releases](https://github.com
 ```
 
 For Windows PowerShell scripts (`start.ps1` / `stop.ps1` / `rotate-key.ps1`), building from source (`Rust 1.96+`), and tunnel setup, see [docs/setup.md](docs/setup.md).
+
+The Windows archive also includes an optional [tray menu](scripts/tray/README.md). It monitors the local gateway, its ngrok tunnel and Desktop Commander Remote. Check the workspace and port before starting services. The tray defaults to port `13006`.
 
 ## Quick Start
 
