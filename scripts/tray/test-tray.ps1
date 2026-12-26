@@ -137,13 +137,27 @@ try {
         Assert-Equal $ui.Root.Items[$key].Enabled $false "read-only $key"
         Assert-Equal ([string]::IsNullOrEmpty($ui.Root.Items[$key].AccessibleName)) $false "accessible $key"
     }
-    foreach ($dpi in 96,120,144,192) {
+    foreach ($dpi in 96,120,144,192,240) {
         $ui.FixedDpi=$dpi
         $ui.Prepare()
-        $ui.Root.Size=$ui.Root.GetPreferredSize([Drawing.Size]::Empty)
-        Assert-Equal $ui.Root.Items['gateway'].Height ([int](28*$dpi/96)) "menu row at $dpi"
-        Assert-Equal $ui.Root.Items['gateway'].Bounds.Top ([int](12*$dpi/96)) "top inset at $dpi"
-        Assert-Equal ($ui.Root.Height-$ui.Root.Items['exit'].Bounds.Bottom) ([int](12*$dpi/96)) "bottom inset at $dpi"
+        $preferred = $ui.Root.GetPreferredSize([Drawing.Size]::Empty)
+        $ui.Root.Size = $preferred
+        $pad = [int](12*$dpi/96)
+        $first = $ui.Root.Items['gateway'].Bounds
+        $last = $ui.Root.Items['exit'].Bounds
+        Assert-Equal $first.Height ([int](28*$dpi/96)) "menu row at $dpi"
+        Assert-Equal $ui.Root.Padding.Top $pad "top padding at $dpi"
+        Assert-Equal $ui.Root.Padding.Bottom $pad "bottom padding at $dpi"
+        # On shorter desktops, WinForms reserves space for scroll buttons.
+        # The complete item stack still has to match the natural menu height.
+        Assert-Equal ($last.Bottom-$first.Top) ($preferred.Height-2*$pad) "menu content at $dpi"
+        if ($ui.Root.Height -lt $preferred.Height) {
+            Assert-Equal $first.Top $ui.Root.DisplayRectangle.Top "first scrollable row at $dpi"
+            Assert-Equal ($last.Bottom -gt $ui.Root.DisplayRectangle.Bottom) $true "scrollable exit at $dpi"
+        } else {
+            Assert-Equal $first.Top $pad "top inset at $dpi"
+            Assert-Equal ($ui.Root.Height-$last.Bottom) $pad "bottom inset at $dpi"
+        }
     }
     $ui.FixedDpi=0
     $ui.Prepare()

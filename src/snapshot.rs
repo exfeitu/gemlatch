@@ -80,7 +80,8 @@ impl SnapshotManager {
                     let rel = rel.to_path_buf();
                     validate_relative_path(&rel)?;
                     (rel, None)
-                } else if self.sandbox.is_unrestricted() || self.sandbox.is_in_write_root(&resolved) {
+                } else if self.sandbox.is_unrestricted() || self.sandbox.is_in_write_root(&resolved)
+                {
                     let abs = crate::sandbox::strip_verbatim_prefix(&resolved)
                         .display()
                         .to_string();
