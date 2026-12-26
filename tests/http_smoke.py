@@ -153,6 +153,56 @@ def _verify_modes(exe, log, allowlist, base):
         process.wait()
 
 
+def _verify_writable_roots(exe, log, allowlist):
+    with tempfile.TemporaryDirectory(prefix="gemlatch-roots-") as directory:
+        base = Path(directory)
+        workspace = base / "workspace"
+        shared = base / "shared space"
+        readonly = shared / "readonly"
+        denied = base / "unauthorized"
+        for path in (workspace, shared, readonly, denied):
+            path.mkdir()
+            (path / "sample.txt").write_text("before", encoding="utf-8")
+        config = base / "allowlist.toml"
+        config.write_text(
+            "extra_write_roots = " + json.dumps([str(shared)], ensure_ascii=False) + "\n"
+            "extra_read_roots = " + json.dumps([str(readonly)], ensure_ascii=False) + "\n"
+            + allowlist.read_text(encoding="utf-8"), encoding="utf-8",
+        )
+        key_file = base / "secret.key"
+        port = _free_port()
+        process, _ = _spawn_server(exe, workspace, config, port, key_file, False)
+        try:
+            key = key_file.read_text(encoding="ascii").strip()
+
+            def call(name, **arguments):
+                result = _rpc_port(port, key, "tools/call", {"name": name, "arguments": arguments})
+                text = "\n".join(item.get("text", "") for item in result["result"]["content"])
+                assert key not in text
+                return text
+
+            def edit(path):
+                return {"path": str(path), "old_str": "before", "new_str": "updated"}
+
+            local = workspace / "sample.txt"
+            external = shared / "sample.txt"
+            for invalid in (readonly / "sample.txt", denied / "sample.txt"):
+                call("safe_patch", edits=[edit(local), edit(invalid)])
+                assert local.read_bytes() == invalid.read_bytes() == b"before"
+            assert "before" in call("batch_read", items=[{"path": str(external)}])
+            new = shared / "new.txt"
+            create = {"path": str(new), "old_str": "", "new_str": "new", "create": True}
+            call("safe_patch", edits=[edit(local), edit(external), create])
+            assert local.read_bytes() == external.read_bytes() == b"updated"
+            assert new.read_bytes() == b"new"
+            call("rollback_last")
+            assert local.read_bytes() == external.read_bytes() == b"before"
+            assert not new.exists()
+            log("Scoped writable roots: read, atomic edits, rollback and read-only overlap passed")
+        finally:
+            _stop_server(process)
+
+
 def _verify_web_lead(exe, log, allowlist):
     with tempfile.TemporaryDirectory(prefix="gemlatch-weblead-") as directory:
         base = Path(directory)
@@ -421,6 +471,7 @@ def _run(args):
         _verify_dual_mode(args.exe, log, args.allowlist)
         if args.isolated:
             _verify_web_lead(args.exe, log, args.allowlist)
+            _verify_writable_roots(args.exe, log, args.allowlist)
         log("PASS: executable + workspace HTTP/MCP checks and isolated shell_exec mode checks; no Gemini/browser/cloud connection claimed")
         return 0
     except Exception as error:

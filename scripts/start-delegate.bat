@@ -70,7 +70,7 @@ echo.
 echo 正在以 Mode 2 (--enable-delegate) 启动 GemLatch，工作区:
 echo     %WORKSPACE%
 echo.
-echo 启动成功后，Worker 私密 MCP URL 会写入 .runtime\current-mcp-url.txt 并复制到剪贴板。
+echo 启动成功后，Worker 私密 MCP URL 会写入 .runtime\current-mcp-url.txt，默认不复制到剪贴板。
 echo Optional: pass -EnableWebLead to enable Web Lead mode; Lead URL is saved to .runtime\current-lead-mcp-url.txt.
 echo.
 

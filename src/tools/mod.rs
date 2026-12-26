@@ -1616,13 +1616,11 @@ impl AgentTools {
         let sandbox = SandboxPath::new(root)?
             .with_unrestricted(unrestricted)
             .with_allow_broad_read_root(allow_broad_read_root)
-            .with_protected_paths(protected_paths.clone())
+            .with_protected_paths(protected_paths)
             .with_read_roots(combined_read_roots)?
             .with_write_roots(executor.extra_write_roots().to_vec())?;
         let snapshots = SnapshotManager::with_sandbox(sandbox.clone());
-        let ledger = WorkspaceLedger::load(root)?
-            .with_unrestricted(unrestricted)
-            .with_protected_paths(protected_paths);
+        let ledger = WorkspaceLedger::load_with_sandbox(sandbox.clone())?;
         let allow_shell_exec = executor.allow_shell_exec();
         let enable_delegate = executor.enable_delegate();
         let allow_read_image = executor.allow_read_image();
@@ -1744,8 +1742,7 @@ impl AgentTools {
         self.isolation_branch = Some(branch);
         self.executor.set_cargo_target_dir(cargo_target_dir.clone());
         self.cargo_target_dir = cargo_target_dir;
-        self.confine_writes_to_root = true;
-        self
+        self.with_write_confinement(true)
     }
 
     pub fn with_bound_task(mut self, task_id: String) -> Self {
@@ -1755,6 +1752,12 @@ impl AgentTools {
 
     pub fn with_write_confinement(mut self, enabled: bool) -> Self {
         self.confine_writes_to_root = enabled;
+        // Recovery must obey the same worktree boundary as new patches.
+        let mut policy = self.sandbox.clone();
+        if enabled {
+            policy.confine_to_workspace();
+        }
+        self.snapshots = SnapshotManager::with_sandbox(policy);
         self
     }
 

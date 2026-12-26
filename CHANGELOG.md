@@ -6,6 +6,7 @@
 
 - 在 allowlist.toml 顶层配置可选的 `extra_write_roots`。快照恢复重新检查授权，工作树隔离和只读限制继续生效。
 - Windows 启动脚本支持专用 ngrok 配置、直连和自动记录域名，默认关闭流量检查，隐藏私密地址并避免写入剪贴板。
+- 修正并发委派时冷却时间超过请求等待上限的处理，并对额外授权目录执行跨目录写入和回滚测试。
 - Windows 包包含[托盘入口](https://github.com/exfeitu/gemlatch/blob/v0.8.2/scripts/tray/README.md)。升级时保留原有 allowlist、密钥、ngrok-local.yml、.runtime、托盘配置和工作区。请勿将本机配置上传或公开分享。
 
 ### Fork v0.6.2 (2026-12-26)

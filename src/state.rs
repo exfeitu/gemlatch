@@ -25,7 +25,7 @@ pub enum LedgerError {
     Json(#[from] serde_json::Error),
     #[error("ledger storage must not be a symbolic link: {0}")]
     UnsafeStorage(PathBuf),
-    #[error("ledger edit path must be workspace-relative: {0}")]
+    #[error("invalid or unauthorized ledger edit path: {0}")]
     InvalidPath(String),
 }
 
@@ -100,8 +100,12 @@ pub struct WorkspaceLedger {
 
 impl WorkspaceLedger {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, LedgerError> {
+        Self::load_with_sandbox(SandboxPath::new(root)?)
+    }
+
+    pub(crate) fn load_with_sandbox(sandbox: SandboxPath) -> Result<Self, LedgerError> {
         let mut ledger = Self {
-            sandbox: SandboxPath::new(root)?,
+            sandbox,
             data: LedgerData::default(),
             redactor: Arc::new(Redactor::default()),
         };
@@ -176,7 +180,13 @@ impl WorkspaceLedger {
         let mut next = self.data.clone();
         for (path, _) in edits {
             let relative = Path::new(path);
-            let invalid = if self.sandbox.is_unrestricted() {
+            let external = relative.is_absolute()
+                && !self.sandbox.write_roots().is_empty()
+                && self
+                    .sandbox
+                    .resolve_for_write(relative)
+                    .is_ok_and(|path| self.sandbox.is_in_write_root(&path));
+            let invalid = if self.sandbox.is_unrestricted() || external {
                 relative.as_os_str().is_empty()
                     || relative.components().any(|part| {
                         matches!(part, std::path::Component::ParentDir)

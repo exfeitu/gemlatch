@@ -70,7 +70,7 @@ echo.
 echo 正在启动 GemLatch，工作区:
 echo     %WORKSPACE%
 echo.
-echo 启动成功后，完整私密 MCP URL 会写入 .runtime\current-mcp-url.txt 并复制到剪贴板。
+echo 启动成功后，完整私密 MCP URL 会写入 .runtime\current-mcp-url.txt，默认不复制到剪贴板。
 echo.
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start.ps1" -Workspace "%WORKSPACE%" %*

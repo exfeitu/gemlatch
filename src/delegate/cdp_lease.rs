@@ -313,14 +313,20 @@ impl CdpUiDispatchGuard {
                         guard.lock_file.read_exact(&mut bytes)?;
                         let delay = u64::from_le_bytes(bytes).saturating_sub(dispatch_clock_ms());
                         if delay > 0 {
-                            tokio::time::timeout_at(
-                                deadline,
-                                tokio::time::sleep(Duration::from_millis(delay)),
-                            )
-                            .await
-                            .map_err(|_| {
-                                io::Error::new(io::ErrorKind::TimedOut, "CDP UI dispatch cooldown")
-                            })?;
+                            let delay = Duration::from_millis(delay);
+                            let now = tokio::time::Instant::now();
+                            let remaining = deadline.saturating_duration_since(now);
+                            // A late executor poll can observe both timers as ready.
+                            // Reject impossible waits before scheduling either timer.
+                            if delay < remaining {
+                                tokio::time::sleep(delay).await;
+                            }
+                            if delay >= remaining || tokio::time::Instant::now() >= deadline {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "CDP UI dispatch cooldown",
+                                ));
+                            }
                         }
                     }
                     return Ok(guard);
@@ -509,7 +515,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let acquire = |timeout| CdpUiDispatchGuard::acquire_in_dir(dir.path(), 9222, timeout);
         let first = acquire(Duration::from_secs(1)).await.unwrap();
-        first.release_after_send(250).await;
+        first.release_after_send(1000).await;
         let Err(err) = acquire(Duration::from_millis(10)).await else {
             panic!("next dispatch started during the cooldown");
         };

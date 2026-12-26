@@ -75,7 +75,7 @@ Runtime artifacts (`.runtime/secret.key`, `.runtime/lead.key`, `.runtime/current
 .\gemlatch.exe doctor --port 3006 --cdp-port 9222                                # One-command health check (add --skip-cdp for Mode 1 only; checks Web Lead when enabled)
 ```
 
-On startup, `start.ps1` generates/reuses `.runtime/secret.key` (and `.runtime/lead.key` when `-EnableWebLead` is passed), launches the selected tunnel (`cloudflared` or `ngrok`), verifies a live public `POST /mcp/<key>` `initialize` (`2025-11-25`) handshake, writes the full URL to `.runtime/current-mcp-url.txt` (and `.runtime/current-lead-mcp-url.txt` for Web Lead, respecting `-RedactUrl`), and copies it to your clipboard. **Treat both full MCP URLs as passwords.**
+On startup, `start.ps1` generates/reuses `.runtime/secret.key` (and `.runtime/lead.key` when `-EnableWebLead` is passed), launches the selected tunnel (`cloudflared` or `ngrok`), verifies a live public `POST /mcp/<key>` `initialize` (`2025-11-25`) handshake, writes the full URL to `.runtime/current-mcp-url.txt` (and `.runtime/current-lead-mcp-url.txt` for Web Lead, respecting `-RedactUrl`), and only copies the worker URL to the clipboard when redaction is explicitly disabled. **Treat both full MCP URLs as passwords.**
 
 ### 4. Linux / macOS / Manual CLI
 

@@ -10,7 +10,7 @@ param(
     [string]$TunnelProtocol = 'auto',
     [switch]$AllowPartialPrecheck,
     [switch]$RotateLeadKey,
-    [switch]$RedactUrl
+    [switch]$RedactUrl = $true
 )
 
 Set-StrictMode -Version Latest

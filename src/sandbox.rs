@@ -269,6 +269,11 @@ impl SandboxPath {
         &self.read_roots
     }
 
+    pub(crate) fn confine_to_workspace(&mut self) {
+        self.unrestricted = false;
+        self.write_roots.clear();
+    }
+
     pub fn write_roots(&self) -> &[PathBuf] {
         &self.write_roots
     }
