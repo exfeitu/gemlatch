@@ -1,198 +1,81 @@
 ﻿#requires -Version 5.1
-# 渲染 GemLatch + Desktop Commander 双状态托盘图标：
-#   左半：GemLatch（四芒星 ◆）  — online 绿 / local 琥珀 / alert 红 / offline 灰
-#   右半：Desktop Commander（终端 >）— on 亮蓝 / starting 琥珀 / off 深灰
-# 用法：powershell -ExecutionPolicy Bypass -File scripts\tray\render-icons.ps1
-param([string]$OutDir = $PSScriptRoot)
+# Render the 12 existing gateway/tunnel and Desktop Commander icon pairs.
+param(
+    [string]$OutDir = $PSScriptRoot,
+    [ValidateSet('system','light','dark')][string]$Theme = 'system'
+)
 
-Add-Type -AssemblyName System.Drawing
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing, PresentationCore, WindowsBase
 
-$GlStates = @(
-    [pscustomobject]@{ Name = 'online';  C1 = '#34D399'; C2 = '#059669'; Glyph = '#FFFFFF'; Alpha = 255 },
-    [pscustomobject]@{ Name = 'local';   C1 = '#FBBF24'; C2 = '#D97706'; Glyph = '#FFFFFF'; Alpha = 255 },
-    [pscustomobject]@{ Name = 'alert';   C1 = '#F87171'; C2 = '#DC2626'; Glyph = '#FFFFFF'; Alpha = 255 },
-    [pscustomobject]@{ Name = 'offline'; C1 = '#64748B'; C2 = '#334155'; Glyph = '#E2E8F0'; Alpha = 175 }
-)
+if ($Theme -eq 'system') {
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    $light = Get-ItemPropertyValue $key SystemUsesLightTheme -ErrorAction SilentlyContinue
+    $Theme = if ($light -eq 0) { 'dark' } else { 'light' }
+}
 
-$DcStates = @(
-    [pscustomobject]@{ Name = 'on';       C1 = '#38BDF8'; C2 = '#0284C7'; Glyph = '#FFFFFF'; Alpha = 255 },
-    [pscustomobject]@{ Name = 'starting'; C1 = '#FBBF24'; C2 = '#D97706'; Glyph = '#FFFFFF'; Alpha = 255 },
-    [pscustomobject]@{ Name = 'off';      C1 = '#475569'; C2 = '#1E293B'; Glyph = '#CBD5E1'; Alpha = 155 }
-)
-
+[xml]$svg = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'gemlatch.svg'))
+$viewSize = [double]($svg.svg.viewBox.Split(' ')[2])
+$GlStates = @('online', 'local', 'alert', 'offline')
+$DcStates = @('on', 'starting', 'off')
 $IcoSizes   = @(16, 20, 24, 32, 40, 48, 64, 128, 256)
 $SheetSizes = @(16, 20, 24, 32, 48, 64)
 
-function Get-SizeProfile {
-    param([int]$Size)
-    if ($Size -le 16) { return [pscustomobject]@{ Radius = 0.24; Stroke = 0.00; Seam = 0.045; StarR = 0.195; ChevW = 0.145; ChevH = 0.165; ChevPen = 0.088 } }
-    if ($Size -le 20) { return [pscustomobject]@{ Radius = 0.235; Stroke = 0.00; Seam = 0.040; StarR = 0.190; ChevW = 0.145; ChevH = 0.165; ChevPen = 0.082 } }
-    if ($Size -le 24) { return [pscustomobject]@{ Radius = 0.23; Stroke = 0.00; Seam = 0.036; StarR = 0.185; ChevW = 0.140; ChevH = 0.165; ChevPen = 0.078 } }
-    if ($Size -le 32) { return [pscustomobject]@{ Radius = 0.22; Stroke = 0.032; Seam = 0.030; StarR = 0.180; ChevW = 0.135; ChevH = 0.165; ChevPen = 0.074 } }
-    return [pscustomobject]@{ Radius = 0.21; Stroke = 0.028; Seam = 0.024; StarR = 0.175; ChevW = 0.130; ChevH = 0.165; ChevPen = 0.068 }
-}
-
-function New-RoundedPath {
-    param([single]$X, [single]$Y, [single]$W, [single]$H, [single]$Radius)
-    $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
-    $d = $Radius * 2
-    $path.AddArc($X, $Y, $d, $d, 180, 90)
-    $path.AddArc([single]($X + $W - $d), $Y, $d, $d, 270, 90)
-    $path.AddArc([single]($X + $W - $d), [single]($Y + $H - $d), $d, $d, 0, 90)
-    $path.AddArc($X, [single]($Y + $H - $d), $d, $d, 90, 90)
-    $path.CloseFigure()
-    return $path
-}
-
-function New-SparklePath {
-    param([single]$Cx, [single]$Cy, [single]$R)
-    # 经典四芒星（Gemini Sparkle）：外尖角 R，内凹控制点 0.22*R
-    $k = [single]($R * 0.22)
-    $p = [System.Drawing.Drawing2D.GraphicsPath]::new()
-    $top    = [System.Drawing.PointF]::new($Cx, [single]($Cy - $R))
-    $right  = [System.Drawing.PointF]::new([single]($Cx + $R), $Cy)
-    $bottom = [System.Drawing.PointF]::new($Cx, [single]($Cy + $R))
-    $left   = [System.Drawing.PointF]::new([single]($Cx - $R), $Cy)
-
-    $p.AddBezier($top,    [System.Drawing.PointF]::new([single]($Cx + $k), [single]($Cy - $k)), [System.Drawing.PointF]::new([single]($Cx + $k), [single]($Cy - $k)), $right)
-    $p.AddBezier($right,  [System.Drawing.PointF]::new([single]($Cx + $k), [single]($Cy + $k)), [System.Drawing.PointF]::new([single]($Cx + $k), [single]($Cy + $k)), $bottom)
-    $p.AddBezier($bottom, [System.Drawing.PointF]::new([single]($Cx - $k), [single]($Cy + $k)), [System.Drawing.PointF]::new([single]($Cx - $k), [single]($Cy + $k)), $left)
-    $p.AddBezier($left,   [System.Drawing.PointF]::new([single]($Cx - $k), [single]($Cy - $k)), [System.Drawing.PointF]::new([single]($Cx - $k), [single]($Cy - $k)), $top)
-    $p.CloseFigure()
-    return $p
-}
-
-function New-DualBadgeBitmap {
-    param(
-        [int]$Size,
-        $Gl,
-        $Dc,
-        $Profile
-    )
-
-    $bmp = [System.Drawing.Bitmap]::new($Size, $Size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $bmp.SetResolution(96, 96)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode   = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-    $g.Clear([System.Drawing.Color]::Transparent)
-
-    $s = [single]$Size
-    $half = [single]($s / 2.0)
-    $radius = [single][Math]::Max(2.0, $s * $Profile.Radius)
-    $clipPath = New-RoundedPath -X 0 -Y 0 -W $s -H $s -Radius $radius
-
-    $g.SetClip($clipPath)
-
-    # 左半：GemLatch 渐变
-    $leftRect = [System.Drawing.RectangleF]::new(0, 0, [single]($half + 1.0), $s)
-    $glGrad = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-        $leftRect,
-        [System.Drawing.ColorTranslator]::FromHtml($Gl.C1),
-        [System.Drawing.ColorTranslator]::FromHtml($Gl.C2),
-        [single]115
-    )
-    $g.FillRectangle($glGrad, $leftRect)
-    $glGrad.Dispose()
-
-    # 右半：Desktop Commander 渐变
-    $rightRect = [System.Drawing.RectangleF]::new($half, 0, [single]($s - $half + 1.0), $s)
-    $dcGrad = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-        $rightRect,
-        [System.Drawing.ColorTranslator]::FromHtml($Dc.C1),
-        [System.Drawing.ColorTranslator]::FromHtml($Dc.C2),
-        [single]115
-    )
-    $g.FillRectangle($dcGrad, $rightRect)
-    $dcGrad.Dispose()
-
-    # 顶部微高光（让大尺寸更有质感）
-    if ($Size -ge 32) {
-        $glossRect = [System.Drawing.RectangleF]::new(0, 0, $s, [single]($s * 0.45))
-        $gloss = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-            $glossRect,
-            [System.Drawing.Color]::FromArgb(34, 255, 255, 255),
-            [System.Drawing.Color]::FromArgb(0, 255, 255, 255),
-            [single]90
-        )
-        $g.FillRectangle($gloss, $glossRect)
-        $gloss.Dispose()
+# The SVG path syntax is also supported by WPF. Keep both service layers
+# independent, including amber transitions and the red gateway alert.
+function New-IconLayer {
+    param([string]$Id, [string]$Mode, [string]$State)
+    $node = $svg.SelectSingleNode("//*[@id='$Id']")
+    $gradient = $svg.SelectSingleNode("//*[@id='$Id-gradient']")
+    $dim = if ($Mode -eq 'dark') { '75736E 75736E' } else { 'B5B1AC B5B1AC' }
+    $colors = switch ($State) {
+        'local'    { 'FBBF24 D97706' }
+        'starting' { 'FBBF24 D97706' }
+        'alert'    { 'F87171 DC2626' }
+        'offline'  { $dim }
+        'off'      { $dim }
+        default    { $node.GetAttribute("data-$Mode") }
     }
-
-    # 中央分割线
-    $seamW = [single][Math]::Max(1.0, $s * $Profile.Seam)
-    $seamBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(130, 15, 23, 42))
-    $g.FillRectangle($seamBrush, [single]($half - $seamW / 2.0), [single]0, $seamW, $s)
-    $seamBrush.Dispose()
-
-    # 左半图标：GemLatch 四芒星 ◆
-    $glBase = [System.Drawing.ColorTranslator]::FromHtml($Gl.Glyph)
-    $glColor = [System.Drawing.Color]::FromArgb($Gl.Alpha, $glBase.R, $glBase.G, $glBase.B)
-    $glBrush = [System.Drawing.SolidBrush]::new($glColor)
-    $starPath = New-SparklePath -Cx ([single]($s * 0.255)) -Cy ([single]($s * 0.50)) -R ([single]($s * $Profile.StarR))
-    $g.FillPath($glBrush, $starPath)
-    $starPath.Dispose()
-    $glBrush.Dispose()
-
-    # 右半图标：Desktop Commander 终端尖括号 >
-    $dcBase = [System.Drawing.ColorTranslator]::FromHtml($Dc.Glyph)
-    $dcColor = [System.Drawing.Color]::FromArgb($Dc.Alpha, $dcBase.R, $dcBase.G, $dcBase.B)
-    $penW = [single][Math]::Max(1.2, $s * $Profile.ChevPen)
-    $dcPen = [System.Drawing.Pen]::new($dcColor, $penW)
-    $dcPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-    $dcPen.EndCap   = [System.Drawing.Drawing2D.LineCap]::Round
-    $dcPen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-
-    $cx = [single]($s * 0.745)
-    $cy = [single]($s * 0.50)
-    $cw = [single]($s * $Profile.ChevW)
-    $ch = [single]($s * $Profile.ChevH)
-    $pts = [System.Drawing.PointF[]]@(
-        [System.Drawing.PointF]::new([single]($cx - $cw * 0.52), [single]($cy - $ch)),
-        [System.Drawing.PointF]::new([single]($cx + $cw * 0.58), $cy),
-        [System.Drawing.PointF]::new([single]($cx - $cw * 0.52), [single]($cy + $ch))
+    $from, $to = $colors.Split(' ')
+    $brush = [Windows.Media.LinearGradientBrush]::new(
+        [Windows.Media.ColorConverter]::ConvertFromString("#$from"),
+        [Windows.Media.ColorConverter]::ConvertFromString("#$to"),
+        [Windows.Point]::new(0,0),
+        [Windows.Point]::new([double]$gradient.x2.TrimEnd('%')/100, [double]$gradient.y2.TrimEnd('%')/100)
     )
-    $g.DrawLines($dcPen, $pts)
-    $dcPen.Dispose()
-
-    # 外框微描边（仅大尺寸）
-    if ($Profile.Stroke -gt 0) {
-        $g.ResetClip()
-        $bw = [single][Math]::Max(1.0, $s * $Profile.Stroke)
-        $inset = [single]($bw / 2.0)
-        $borderPath = New-RoundedPath -X $inset -Y $inset -W ([single]($s - $bw)) -H ([single]($s - $bw)) -Radius ([single][Math]::Max(1.0, $radius - $inset))
-        $bPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(64, 255, 255, 255), $bw)
-        $g.DrawPath($bPen, $borderPath)
-        $bPen.Dispose()
-        $borderPath.Dispose()
-    }
-
-    $clipPath.Dispose()
-    $g.Dispose()
-    return $bmp
+    return [Windows.Media.GeometryDrawing]::new($brush, $null, [Windows.Media.Geometry]::Parse($node.d))
 }
 
+$layers = @{}
+foreach ($mode in 'light','dark') {
+    foreach ($state in $GlStates) { $layers["$mode-$state"] = New-IconLayer ngrok $mode $state }
+    foreach ($state in $DcStates) { $layers["$mode-$state"] = New-IconLayer mcp $mode $state }
+}
+
+# Supersample the SVG, then downscale with premultiplied alpha for tray sizes.
 function New-StateBitmap {
-    param([int]$Size, $Gl, $Dc)
-    $pr = Get-SizeProfile -Size $Size
+    param([int]$Size, $Gl, $Dc, [string]$Mode = $Theme)
+    $scale = if ($Size -le 24) { 12 } elseif ($Size -le 64) { 6 } else { 3 }
+    $side = $Size * $scale
+    $visual = [Windows.Media.DrawingVisual]::new()
+    $context = $visual.RenderOpen()
+    try {
+        $context.PushTransform([Windows.Media.ScaleTransform]::new($side/$viewSize, $side/$viewSize))
+        $context.DrawDrawing($layers["$Mode-$Dc"])
+        $context.DrawDrawing($layers["$Mode-$Gl"])
+        $context.Pop()
+    } finally { $context.Close() }
 
-    # 小尺寸走 4x 超采样再缩回来，边缘更锐利干净
-    if ($Size -le 24) {
-        $big = New-DualBadgeBitmap -Size ($Size * 4) -Gl $Gl -Dc $Dc -Profile $pr
-        $small = [System.Drawing.Bitmap]::new($Size, $Size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-        $small.SetResolution(96, 96)
-        $gs = [System.Drawing.Graphics]::FromImage($small)
-        $gs.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $gs.PixelOffsetMode   = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        $gs.Clear([System.Drawing.Color]::Transparent)
-        $gs.DrawImage($big, [System.Drawing.Rectangle]::new(0, 0, $Size, $Size))
-        $gs.Dispose()
-        $big.Dispose()
-        return $small
-    }
-
-    return New-DualBadgeBitmap -Size $Size -Gl $Gl -Dc $Dc -Profile $pr
+    $raster = [Windows.Media.Imaging.RenderTargetBitmap]::new($side, $side, 96, 96, [Windows.Media.PixelFormats]::Pbgra32)
+    $raster.Render($visual)
+    $small = [Windows.Media.Imaging.TransformedBitmap]::new($raster, [Windows.Media.ScaleTransform]::new(1/$scale, 1/$scale))
+    $bmp = [Drawing.Bitmap]::new($Size, $Size, [Drawing.Imaging.PixelFormat]::Format32bppPArgb)
+    $rect = [Drawing.Rectangle]::new(0, 0, $Size, $Size)
+    $bits = $bmp.LockBits($rect, [Drawing.Imaging.ImageLockMode]::WriteOnly, $bmp.PixelFormat)
+    try {
+        $small.CopyPixels([Windows.Int32Rect]::Empty, $bits.Scan0, $Size * $bits.Stride, $bits.Stride)
+    } finally { $bmp.UnlockBits($bits) }
+    return $bmp
 }
 
 function Write-Ico {
@@ -226,7 +109,7 @@ function Write-Ico {
 }
 
 function New-PreviewSheet {
-    param([string]$Path, [string]$Bg, [string]$Fg, $Pairs)
+    param([string]$Path, [string]$Bg, [string]$Fg, $Pairs, [string]$Mode)
 
     $pad    = 26
     $gap    = 20
@@ -252,7 +135,7 @@ function New-PreviewSheet {
         $g.DrawString($pair.Label, $fName, $br, [single]$pad, [single]($y + $iconH / 2 - 7))
         $x = $pad + $labelW
         foreach ($s in $SheetSizes) {
-            $icon = New-StateBitmap -Size $s -Gl $pair.Gl -Dc $pair.Dc
+            $icon = New-StateBitmap -Size $s -Gl $pair.Gl -Dc $pair.Dc -Mode $Mode
             $iy = [int]($y + ($iconH - $s) / 2)
             $g.DrawImage($icon, [int]$x, $iy, $s, $s)
             $g.DrawString([string]$s, $fNum, $br, [single]$x, [single]($y + $iconH + 6))
@@ -300,7 +183,7 @@ if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Forc
 # 生成全部 12 组合：gemlatch-<gl>-<dc>.ico
 foreach ($gl in $GlStates) {
     foreach ($dc in $DcStates) {
-        $fileName = "gemlatch-{0}-{1}.ico" -f $gl.Name, $dc.Name
+        $fileName = "gemlatch-{0}-{1}.ico" -f $gl, $dc
         Write-Ico -Path (Join-Path $OutDir $fileName) -Gl $gl -Dc $dc -Sizes $IcoSizes
     }
 }
@@ -315,8 +198,8 @@ $previewPairs = @(
     [pscustomobject]@{ Label = 'offline + dc:off'; Gl = $GlStates[3]; Dc = $DcStates[2] }
 )
 
-New-PreviewSheet -Path (Join-Path $OutDir 'preview-light.png') -Bg '#EEF2F7' -Fg '#334155' -Pairs $previewPairs
-New-PreviewSheet -Path (Join-Path $OutDir 'preview-dark.png')  -Bg '#0B1220' -Fg '#CBD5E1' -Pairs $previewPairs
+New-PreviewSheet -Path (Join-Path $OutDir 'preview-light.png') -Bg '#EEF2F7' -Fg '#334155' -Mode light -Pairs $previewPairs
+New-PreviewSheet -Path (Join-Path $OutDir 'preview-dark.png')  -Bg '#0B1220' -Fg '#CBD5E1' -Mode dark -Pairs $previewPairs
 New-ZoomSheet -Path (Join-Path $OutDir 'preview-zoom16.png') -Size 16 -Zoom 12 -Pairs $previewPairs[0,1,4,5]
 New-ZoomSheet -Path (Join-Path $OutDir 'preview-zoom20.png') -Size 20 -Zoom 10 -Pairs $previewPairs[0,1,4,5]
 
