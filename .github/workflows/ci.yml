@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15]
+        os: [windows-latest, ubuntu-latest, macos-26-intel]
     steps:
       - uses: actions/checkout@v4
 
@@ -36,6 +36,12 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked
+
+      - name: Check Apple Silicon target
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --locked --target aarch64-apple-darwin
 
   lint:
     name: fmt & clippy
