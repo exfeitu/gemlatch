@@ -370,11 +370,13 @@ try {
     if ($RedactUrl) { Write-Host "$origin/mcp/<redacted>" -ForegroundColor Yellow }
     else { Write-Host $endpoint -ForegroundColor Yellow }
     Write-Host "Saved locally: $urlFile"
-    try {
-        Set-Clipboard -Value $endpoint -ErrorAction Stop
-        Write-Host 'Copied to the Windows clipboard.' -ForegroundColor Green
-    } catch {
-        Write-Warning "Clipboard unavailable. The complete endpoint is saved in $urlFile."
+    if (-not $RedactUrl) {
+        try {
+            Set-Clipboard -Value $endpoint -ErrorAction Stop
+            Write-Host 'Copied to the Windows clipboard.' -ForegroundColor Green
+        } catch {
+            Write-Warning "Clipboard unavailable. The complete endpoint is saved in $urlFile."
+        }
     }
     Write-Host "$resolvedTunnel PID: $($tunnelProcess.Id). Public HTTPS MCP handshake verified."
     if ($resolvedTunnel -eq 'cloudflared') { Write-Host 'Quick Tunnel URLs change after restart; use -Tunnel ngrok or a Cloudflare Named Tunnel for a fixed URL.' } elseif ($null -eq $ngrokSpec) { Write-Host 'Tip: free ngrok accounts include 1 permanent static domain. Pass -NgrokDomain <your-domain> once to save it to .runtime\ngrok-domain.txt so restarts reuse the same URL without updating Gemini Web.' }

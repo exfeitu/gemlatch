@@ -1,0 +1,189 @@
+﻿#requires -Version 5.1
+# Local fixtures only. No service commands, network calls, login tasks or real credentials.
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'probe.ps1')
+$tests = 0
+function Assert-Equal($Actual,$Expected,[string]$Name) {
+    if ($Actual -ne $Expected) { throw "Failed: $Name" }
+    $script:tests++
+}
+$dir = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ("..\..\.runtime\tray-test-"+[guid]::NewGuid().ToString('N')))).FullName
+$runtime = (New-Item -ItemType Directory -Path (Join-Path $dir '.runtime')).FullName
+$command = 'node.exe "X:\some path\node_modules\@wonderwhy-er\desktop-commander\dist\index.js"'
+Assert-Equal (Test-RemoteCommand "$command remote") $true 'Remote worker'
+Assert-Equal (Test-RemoteCommand $command) $false 'stdio worker'
+Assert-Equal (Test-RemoteCommand "$command remote --logout") $false 'utility'
+Assert-Equal (Test-RemoteCommand 'node "X:\npm\bin\npx-cli.js" --yes @wonderwhy-er/desktop-commander@latest remote') $true 'launcher'
+Assert-Equal (Test-RemoteCommand 'node desktop-commander\notes.js remote') $false 'unrelated node'
+$worker = [pscustomobject]@{CommandLine="$command remote";CreationDate=(Get-Date).AddMinutes(-1)}
+Assert-Equal (Get-RemoteState @() $dir) off 'no Remote'
+Assert-Equal (Get-RemoteState @($worker) $dir) unverified 'worker alone'
+$log = Join-Path $dir remote-mon.log
+'2001-01-01T00:00:00Z  Device ready (device dummy)' | Set-Content $log -Encoding UTF8
+Assert-Equal (Get-RemoteState @($worker) $dir) unverified 'previous run'
+foreach ($case in @(
+    @('Connecting to Remote MCP','connecting'),
+    @('Connected to Remote MCP','connecting'),
+    @('Channel subscribed','connecting'),
+    @('Device ready (device demo)','online'),
+    @('Channel closed','lost'),
+    @('Desktop Commander Remote is connected','online'),
+    @('Remote session expired','lost'),
+    @('Device startup failed','error')
+)) {
+    ([datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')+'  '+$case[0]) | Add-Content $log -Encoding UTF8
+    Assert-Equal (Get-RemoteState @($worker) $dir) $case[1] $case[0]
+}
+Assert-Equal (Get-RemoteState @($worker,$worker) $dir) unverified 'ambiguous workers'
+
+$cfg = @{Port=13006;NgrokApiPort=4040;RepoRoot=$dir;PollMs=4000;AutoStart=$false;DesktopCommanderAutoStart=$false}
+$healthFixture = @{status='ok';version='1.2.3';tools=8}
+$sessionFixture = @{status='online'}
+$target = @{proto='https';public_url='https://fixture.invalid';config=@{addr='http://127.0.0.1:13006'}}
+$others = @{proto='https';public_url='https://other.invalid';config=@{addr='http://127.0.0.1:9999'}}
+$listFixture = @{tunnels=@($others,$target)}
+function Read-LocalJson($Port,$Path) {
+    switch ($Path) {
+        'health' { $healthFixture }
+        'api/status' { $sessionFixture }
+        'api/tunnels' { $listFixture }
+    }
+}
+function Get-Process {}
+function Get-DesktopCommanderProcesses { if ($mockRemote) { $worker } }
+function Test-RemoteSocket { return $socket }
+$mockRemote=$false
+function Test-RecordedProcess($Record,$Name) { $Name -eq $owned }
+$owned = ''
+$address = Join-Path $runtime 'current-mcp-url.txt'
+('https://other.invalid/mcp/'+('a'*43)) | Set-Content $address
+$mockRemote = $true
+function Get-RemoteState { return 'online' }
+$socket = $false
+Assert-Equal (Get-TrayProbe $cfg).Remote unverified 'no live socket'
+$socket = $true
+Assert-Equal (Get-TrayProbe $cfg).Remote online 'ready worker with socket'
+$mockRemote = $false
+$result = Get-TrayProbe $cfg
+Assert-Equal $result.Origin $target.public_url 'port selection'
+Assert-Equal $result.CanCopy $false 'stale address'
+('https://fixture.invalid/mcp/'+('a'*43)) | Set-Content $address
+Assert-Equal (Get-TrayProbe $cfg).CanCopy $true 'matched address'
+$sessionFixture.status='offline'
+Assert-Equal (Get-TrayProbe $cfg).Tunnel lost 'disconnected agent'
+$sessionFixture.status=''
+Assert-Equal (Get-TrayProbe $cfg).Tunnel unverified 'no session proof'
+$sessionFixture.status='online'
+$healthFixture=$null
+$owned='gemlatch'
+$result=Get-TrayProbe $cfg
+Assert-Equal $result.Gateway error 'unresponsive gateway'
+Assert-Equal $result.Tunnel online 'independent tunnel'
+Assert-Equal $result.CanCopy $false 'unhealthy gateway'
+$target.config.addr='http://example127.0.0.1:13006'
+Assert-Equal (Get-TrayProbe $cfg).Tunnel off 'foreign tunnel'
+$owned='ngrok'
+Assert-Equal (Get-TrayProbe $cfg).Tunnel lost 'missing binding'
+$listFixture=$null
+Assert-Equal (Get-TrayProbe $cfg).Tunnel error 'ngrok process without API'
+
+# Load definitions only. The real entry point and the service scripts never run.
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+Add-Type -Path (Join-Path $PSScriptRoot 'TrayMenu.cs') -ReferencedAssemblies System.Drawing,System.Windows.Forms
+$errors=$tokens=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'gemlatch-tray.ps1'),[ref]$tokens,[ref]$errors)
+Assert-Equal $errors.Count 0 'PowerShell syntax'
+$ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] },$false) |
+    ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+$view=[GemLatch.Snapshot]::new()
+$ui=[GemLatch.TrayMenu]::new($false)
+$notify=@{}
+$Icons=@{}
+$StatusLog=Join-Path $dir 'tray-log.txt'
+$AppDir=$dir
+$probeWorker=[powershell]::Create()
+$nextPoll=[datetime]::MinValue
+$generation=1
+$LastAttempt=$DcLastAttempt=[datetime]::MinValue
+function Start-GemLatch { $script:starts++; return $true }
+function Stop-GemLatch { $script:stops++; return $true }
+function Start-DesktopCommander { $script:dcStarts++; return $true }
+function Stop-DesktopCommander { $script:dcStops++; return $true }
+function Show-Notice {}
+$starts=$stops=$dcStarts=$dcStops=0
+"function Get-TrayProbe { [pscustomobject]@{Gateway='online';Tunnel='off';Remote='off';Processes=0;Tools=8;Version='0.8.1';CanCopy=0;HasLog=0} }" |
+    Set-Content (Join-Path $dir 'probe.ps1')
+try {
+    foreach ($round in 1..2) {
+        Request-Probe
+        Update-Tray
+        if (-not $script:Pending.AsyncWaitHandle.WaitOne(4000)) {throw 'probe timeout'}
+        Update-Tray
+        Assert-Equal $View.Gateway online 'async poll'
+        Assert-Equal $View.Pair local 'partial connection'
+    }
+    $script:keySeen=''
+    $ui.add_Command({param($key) $script:keySeen=$key})
+    $ui.Root.Items['group'].PerformClick()
+    Assert-Equal $script:keySeen groupStop 'button routing'
+    $ui.Root.Items['private'].PerformClick()
+    Assert-Equal $script:keySeen groupStop 'disabled copy'
+    $restart=$ui.Root.Items['restart'].DropDown
+    $restart.Items['groupRestart'].PerformClick()
+    Assert-Equal $script:keySeen groupRestart 'restart gateway from submenu'
+    $restart.Items['dcRestart'].PerformClick()
+    Assert-Equal $script:keySeen dcRestart 'restart remote from submenu'
+    foreach ($key in 'gateway','tunnel','remote') {
+        Assert-Equal $ui.Root.Items[$key].Enabled $false "read-only $key"
+        Assert-Equal ([string]::IsNullOrEmpty($ui.Root.Items[$key].AccessibleName)) $false "accessible $key"
+    }
+    foreach ($dpi in 96,120,144,192) {
+        $ui.FixedDpi=$dpi
+        $ui.Prepare()
+        $ui.Root.Size=$ui.Root.GetPreferredSize([Drawing.Size]::Empty)
+        Assert-Equal $ui.Root.Items['gateway'].Height ([int](28*$dpi/96)) "menu row at $dpi"
+        Assert-Equal $ui.Root.Items['gateway'].Bounds.Top ([int](12*$dpi/96)) "top inset at $dpi"
+        Assert-Equal ($ui.Root.Height-$ui.Root.Items['exit'].Bounds.Bottom) ([int](12*$dpi/96)) "bottom inset at $dpi"
+    }
+    $ui.FixedDpi=0
+    $ui.Prepare()
+    $cfg.AutoStart=$cfg.DesktopCommanderAutoStart=$true
+    Invoke-ServiceChange groupStop
+    Invoke-ServiceChange dcStop
+    $view.Operation=''
+    $result.Gateway=$result.Remote=$result.Tunnel='off'
+    Receive-Probe $result
+    Assert-Equal $starts 0 'manual gateway stop suppression'
+    Assert-Equal $dcStarts 0 'manual Remote stop suppression'
+    Invoke-ServiceChange groupStart
+    Invoke-ServiceChange dcStart
+    Assert-Equal $starts 1 'gateway command'
+    Assert-Equal $dcStarts 1 'Remote command'
+    Assert-Equal $View.Gateway starting 'gateway transition'
+    Assert-Equal $View.Remote starting 'Remote transition'
+    Assert-Equal $ui.Root.Items['group'].Enabled $false 'busy guard'
+    Assert-Equal $restart.Items['groupRestart'].Enabled $false 'gateway restart busy guard'
+    Assert-Equal $restart.Items['dcRestart'].Enabled $false 'remote restart busy guard'
+    $view.Operation=$view.RemoteOperation=''
+    $LastAttempt=$DcLastAttempt=Get-Date
+    Receive-Probe $result
+    Assert-Equal $starts 1 'backoff'
+    Assert-Equal $dcStarts 1 'Remote backoff'
+    $LastAttempt=$DcLastAttempt=[datetime]::MinValue
+    Receive-Probe $result
+    Assert-Equal $starts 2 'auto recovery'
+    Assert-Equal $dcStarts 2 'Remote auto recovery'
+    $legacy = Join-Path $dir 'legacy.log'
+    @('[12-20 19:00:00] state online online off','[12-20 19:00:01] start| https://example.invalid/mcp/demo','token=private','Device ready (device private)') | Set-Content $legacy
+    Assert-Equal (Get-LogSummary $legacy $false) '[12-20 19:00:00] state online online off' 'legacy log filtering'
+    Assert-Equal (Get-LogSummary $legacy $true) 'Remote  ·  已连接' 'Remote log filtering'
+    $jobFile=Join-Path $dir 'stub.ps1'
+    "Write-Host 'never-log-this'; throw 'never-log-this'" | Set-Content $jobFile
+    $job=Start-ScriptJob $jobFile @{}
+    Assert-Equal (Complete-ScriptJob $job) $false 'failed job'
+    Assert-Equal ([IO.File]::ReadAllText($StatusLog) -match 'never-log-this') $false 'error redaction'
+} finally {
+    $probeWorker.Dispose()
+    $ui.Dispose()
+}
+"$tests checks passed"

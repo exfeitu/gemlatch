@@ -28,6 +28,11 @@ jobs:
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Check the Windows tray with offline fixtures
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\scripts\tray\test-tray.ps1
+
       - name: Run tests
         run: cargo test --locked
 

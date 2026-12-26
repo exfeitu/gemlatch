@@ -8,6 +8,8 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tray\gemlatch-tray.ps1
 # 首次运行会在本目录生成 config.json（本机路径，不入库）与 gemlatch-*.ico。
 
+param([string]$CaptureDirectory)
+
 $AppDir = $PSScriptRoot
 if (-not $AppDir) { $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
 
@@ -17,29 +19,33 @@ $ConfigPath = Join-Path $AppDir 'config.json'
 $CheckFile  = Join-Path $AppDir 'icon-check.txt'
 
 trap {
-    (($_ | Out-String) + "`r`n---- stack ----`r`n" + $_.ScriptStackTrace) |
-        Set-Content -Path $ErrorLog -Encoding UTF8
+    $failure = 'Tray failure at line {0} ({1})' -f $_.InvocationInfo.ScriptLineNumber, $_.Exception.GetType().Name
+    if ($CaptureDirectory) { [Console]::Error.WriteLine($failure) }
+    else { Set-Content -LiteralPath $ErrorLog -Value $failure -Encoding UTF8 }
     exit 1
 }
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+Add-Type -Path (Join-Path $AppDir 'TrayMenu.cs') -ReferencedAssemblies System.Drawing,System.Windows.Forms
+[GemLatch.TrayMenu]::EnableDpi()
+. (Join-Path $AppDir 'probe.ps1')
 $ProgressPreference    = 'SilentlyContinue'
 
-# ---- 单实例 ----
-$mutex = [System.Threading.Mutex]::new($false, 'GemLatchTray_SingleInstance')
-if (-not $mutex.WaitOne(0)) { exit 0 }
-
-try {
+# Capture exits before task discovery, icon generation, timers and service actions.
+if (-not $CaptureDirectory) {
+    $mutex = [System.Threading.Mutex]::new($false, 'GemLatchTray_SingleInstance')
+    try { if (-not $mutex.WaitOne(0)) { exit 0 } } catch [Threading.AbandonedMutexException] {}
     if ((Test-Path -LiteralPath $StatusLog) -and ((Get-Item -LiteralPath $StatusLog).Length -gt 262144)) {
         Move-Item -LiteralPath $StatusLog -Destination ($StatusLog + '.old') -Force
     }
-} catch { }
+}
 
 function Write-Log {
     param([string]$Message)
+    if ($CaptureDirectory) { return }
     try {
         $line = "[{0}] {1}" -f (Get-Date -Format 'MM-dd HH:mm:ss'), $Message
         Add-Content -LiteralPath $StatusLog -Value $line -Encoding UTF8
@@ -70,8 +76,8 @@ function Get-Config {
         Port                      = 13006
         NgrokApiPort              = 4040
         NgrokDomain               = ''
-        AutoStart                 = $true
-        DesktopCommanderAutoStart = $true
+        AutoStart                 = $false
+        DesktopCommanderAutoStart = $false
         DesktopCommanderPackage   = '@wonderwhy-er/desktop-commander@latest'
         PollMs                    = 4000
     }
@@ -83,97 +89,74 @@ function Get-Config {
                 if ($null -ne $j.$k) { $cfg[$k] = $j.$k }
             }
         } catch {
-            Write-Log ("config parse failed: {0}" -f $_.Exception.Message)
+            Write-Log 'config parse failed'
+            throw
         }
-    } else {
+    } elseif (-not $CaptureDirectory) {
         $text = $cfg | ConvertTo-Json
         [System.IO.File]::WriteAllText($ConfigPath, $text, (New-Object System.Text.UTF8Encoding($false)))
         Write-Log 'config.json created with defaults'
     }
+    foreach ($key in 'Port','NgrokApiPort') {
+        if ([int]$cfg[$key] -lt 1 -or [int]$cfg[$key] -gt 65535) { throw 'Invalid port' }
+    }
+    $cfg.PollMs = [math]::Max(1000,[int]$cfg.PollMs)
     return $cfg
 }
 
 $script:Cfg            = Get-Config
-$script:State          = 'offline'
-$script:Health         = $null
-$script:Tunnel         = $null
-$script:McpUrl         = $null
-$script:StartJob       = $null
-$script:StopJob        = $null
-$script:PendingRestart = $false
-$script:StartAttempts  = 0
-$script:LastAttempt    = $null
-$script:SuppressAuto   = $false
-$script:GraceUntil     = $null
+$script:View = [GemLatch.Snapshot]::new()
+$script:View.Port = $Cfg.Port
+$script:View.ApiPort = $Cfg.NgrokApiPort
+$script:Ui = [GemLatch.TrayMenu]::new($false)
+$ThemeFile = Join-Path $AppDir 'appearance.txt'
 
-$script:DcState         = 'offline'
-$script:DcStartAttempts = 0
-$script:DcLastAttempt   = $null
-$script:DcSuppressAuto  = $false
-$script:DcGraceUntil    = $null
-$script:DcStdoutLog     = Join-Path $script:Cfg.RepoRoot '.runtime\desktop-commander.stdout.log'
-$script:DcStderrLog     = Join-Path $script:Cfg.RepoRoot '.runtime\desktop-commander.stderr.log'
-
-# ---- 探测 ----
-function Test-Health {
-    try {
-        $r = Invoke-RestMethod -Uri ('http://127.0.0.1:{0}/health' -f $script:Cfg.Port) -TimeoutSec 2 -Proxy $null -ErrorAction Stop
-        if ($null -ne $r -and $r.status -eq 'ok') { return $r }
-    } catch { }
-    return $null
-}
-
-function Get-TunnelInfo {
-    try {
-        $r = Invoke-RestMethod -Uri ('http://127.0.0.1:{0}/api/tunnels' -f $script:Cfg.NgrokApiPort) -TimeoutSec 2 -ErrorAction Stop
-        $list = @($r.tunnels)
-        if ($list.Count -eq 0) { return $null }
-        $hit = @($list | Where-Object { $_.proto -eq 'https' -and [string]$_.public_url -match '^https://' })
-        if ($hit.Count -eq 0) { return $null }
-        return $hit[0]
-    } catch { }
-    return $null
-}
-
-function Get-McpUrl {
-    $f = Join-Path $script:Cfg.RepoRoot '.runtime\current-mcp-url.txt'
-    if (-not (Test-Path -LiteralPath $f)) { return $null }
-    try {
-        $v = ([System.IO.File]::ReadAllText($f)).Trim()
-        if ([string]::IsNullOrWhiteSpace($v)) { return $null }
-        return $v
-    } catch { return $null }
-}
-
-function Get-GatewayProcesses {
-    $list = @()
-    try { $list = @(Get-CimInstance Win32_Process -Filter "Name = 'gemlatch.exe'" -ErrorAction Stop) } catch { }
-    if ($list.Count -eq 0) { $list = @(Get-Process -Name 'gemlatch' -ErrorAction SilentlyContinue) }
-    return $list
-}
-
-function Get-DesktopCommanderProcesses {
-    try {
-        return @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction Stop |
-            Where-Object { [string]$_.CommandLine -match '(?i)desktop-commander' })
-    } catch {
-        return @()
+function Set-ProbeView($Result) {
+    foreach ($key in 'Gateway','Tunnel','Remote','Version','Tools','Processes','CanCopy','HasLog') {
+        $script:View.$key = $Result.$key
     }
+    $script:View.Stamp = Get-Date -Format 'HH:mm:ss'
+    $script:View.Refreshing = $false
+    $script:Origin = $Result.Origin
 }
 
-function Get-DesktopCommanderState {
-    param($Procs)
-    $list = @($Procs)
-    if ($list.Count -eq 0) { return 'offline' }
-    foreach ($p in $list) {
-        if ([string]$p.CommandLine -match '(?i)desktop-commander[\\/]dist[\\/]index\.js') {
-            return 'running'
+if ($CaptureDirectory) {
+    Set-ProbeView (Get-TrayProbe $Cfg)
+    $logoFile = Join-Path $AppDir "gemlatch-$($View.Pair)-$($View.RemoteIcon).ico"
+    if (Test-Path -LiteralPath $logoFile) { $Ui.Logo = [Drawing.Icon]::new($logoFile,48,48) }
+    $Ui.Update($View)
+    $menu = $Ui.Root
+    foreach ($mode in 'light','dark') {
+        $Ui.Theme = $mode
+        foreach ($dpi in 96,120,144,192) {
+            $Ui.FixedDpi = $dpi
+            $Ui.Prepare()
+            $menu.Size = $menu.GetPreferredSize([Drawing.Size]::Empty)
+            $bmp = $Ui.CaptureMenu($menu)
+            $bmp.Save((Join-Path $CaptureDirectory "current-$mode-$dpi.png"),[Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
         }
     }
-    return 'starting'
+    $View.Tip
+    if ($Ui.Logo) { $Ui.Logo.Dispose() }
+    $Ui.Dispose()
+    return
 }
 
-# ---- 脚本执行（进程内 runspace，不拉子进程）----
+if (Test-Path -LiteralPath $ThemeFile) {
+    $mode = [IO.File]::ReadAllText($ThemeFile).Trim()
+    if ($mode -in 'light','dark','system') { $Ui.Theme=$mode; $Ui.Prepare() }
+}
+
+$script:StartAttempts = $script:DcStartAttempts = 0
+$script:LastAttempt = $script:DcLastAttempt = [datetime]::MinValue
+$script:SuppressAuto = $script:DcSuppressAuto = $false
+$script:NextPoll = [datetime]::MinValue
+$script:Generation = 0
+$script:Previous = ''
+$script:Origin = ''
+$script:StartJob = $script:StopJob = $null
+
 function Start-ScriptJob {
     param([string]$Path, [hashtable]$Params)
 
@@ -191,70 +174,44 @@ function Start-ScriptJob {
     return [pscustomobject]@{ PS = $ps; Handle = $handle; Runspace = $rs; Path = $Path }
 }
 
-function Complete-ScriptJob {
-    param($Job, [string]$Tag)
+function Close-ScriptJob($Job) {
+    $Job.PS.Dispose()
+    $Job.Runspace.Dispose()
+}
 
-    if (-not $Job -or -not $Job.Handle.IsCompleted) { return $false }
-
-    try { [void]$Job.PS.EndInvoke($Job.Handle) } catch { Write-Log ("{0} threw: {1}" -f $Tag, $_.Exception.Message) }
-
+# Never forward start.ps1 host messages, node output or raw exception text to the tray log.
+function Complete-ScriptJob($Job) {
     try {
-        foreach ($rec in @($Job.PS.Streams.Information)) {
-            $msg = [string]$rec.MessageData
-            if (-not [string]::IsNullOrWhiteSpace($msg)) { Write-Log ("{0}| {1}" -f $Tag, $msg.Trim()) }
-        }
-        foreach ($e in @($Job.PS.Streams.Error)) {
-            $msg = $e.ToString()
-            if (-not [string]::IsNullOrWhiteSpace($msg)) { Write-Log ("{0}! {1}" -f $Tag, $msg.Trim()) }
-        }
-    } catch { }
-
-    try { $Job.PS.Dispose() } catch { }
-    try { $Job.Runspace.Dispose() } catch { }
-    return $true
+        [void]$Job.PS.EndInvoke($Job.Handle)
+        return -not $Job.PS.HadErrors
+    } catch { return $false }
+    finally { Close-ScriptJob $Job }
 }
 
-function Test-JobRunning {
-    param($Job)
-    return [bool]($Job -and -not $Job.Handle.IsCompleted)
-}
-
-# ---- 启停 ----
 function Start-GemLatch {
-    if (Test-JobRunning $script:StartJob) {
-        Write-Log 'start skipped: previous start still running'
-        return $false
-    }
     $scriptPath = Join-Path $script:Cfg.RepoRoot 'scripts\start.ps1'
     if (-not (Test-Path -LiteralPath $scriptPath)) {
-        Write-Log ('start aborted: {0} not found' -f $scriptPath)
+        Write-Log 'start aborted: missing file'
         return $false
     }
 
-    $params = @{ Workspace = [string]$script:Cfg.Workspace; Port = [int]$script:Cfg.Port }
+    $params = @{ RedactUrl = $true; Workspace = [string]$script:Cfg.Workspace; Port = [int]$script:Cfg.Port }
     if ($script:Cfg.NgrokDomain) { $params['NgrokDomain'] = [string]$script:Cfg.NgrokDomain }
 
     try {
         $script:StartJob = Start-ScriptJob -Path $scriptPath -Params $params
-        $script:StartAttempts++
-        $script:LastAttempt = Get-Date
-        Write-Log ('start launched (attempt {0}) workspace={1} port={2}' -f $script:StartAttempts, $script:Cfg.Workspace, $script:Cfg.Port)
+        Write-Log 'start launched'
         return $true
     } catch {
-        Write-Log ('start error: {0}' -f $_.Exception.Message)
+        Write-Log 'start error'
         return $false
     }
 }
 
 function Stop-GemLatch {
-    if (Test-JobRunning $script:StartJob) {
-        try { $script:StartJob.PS.Stop() } catch { }
-        try { Complete-ScriptJob $script:StartJob 'start' | Out-Null } catch { }
-        $script:StartJob = $null
-    }
     $scriptPath = Join-Path $script:Cfg.RepoRoot 'scripts\stop.ps1'
     if (-not (Test-Path -LiteralPath $scriptPath)) {
-        Write-Log ('stop aborted: {0} not found' -f $scriptPath)
+        Write-Log 'stop aborted: missing file'
         return $false
     }
     try {
@@ -262,7 +219,7 @@ function Stop-GemLatch {
         Write-Log 'stop launched'
         return $true
     } catch {
-        Write-Log ('stop error: {0}' -f $_.Exception.Message)
+        Write-Log 'stop error'
         return $false
     }
 }
@@ -282,7 +239,7 @@ function Start-DesktopCommander {
     $nodeExe = $nodeCmd.Source
     $npxCli  = Join-Path (Split-Path -Parent $nodeExe) 'node_modules\npm\bin\npx-cli.js'
     if (-not (Test-Path -LiteralPath $npxCli -PathType Leaf)) {
-        Write-Log ('dc start aborted: {0} not found' -f $npxCli)
+        Write-Log 'dc start aborted: missing file'
         return $false
     }
 
@@ -304,13 +261,10 @@ function Start-DesktopCommander {
             -RedirectStandardOutput $script:DcStdoutLog `
             -RedirectStandardError $script:DcStderrLog `
             -PassThru
-        $script:DcStartAttempts++
-        $script:DcLastAttempt = Get-Date
-        $script:DcGraceUntil  = (Get-Date).AddSeconds(25)
-        Write-Log ('dc start launched (attempt {0}, pid={1}, pkg={2})' -f $script:DcStartAttempts, $proc.Id, $pkg)
+        Write-Log 'dc start launched'
         return $true
     } catch {
-        Write-Log ('dc start error: {0}' -f $_.Exception.Message)
+        Write-Log 'dc start error'
         return $false
     }
 }
@@ -324,16 +278,19 @@ function Stop-DesktopCommander {
     $stopped = 0
     foreach ($p in $procs) {
         try {
-            Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction Stop
+            $process = Get-Process -Id $p.ProcessId -ErrorAction Stop
+            if ($process.ProcessName -ne 'node' -or [Math]::Abs(($process.StartTime-$p.CreationDate).TotalMilliseconds) -gt 2) { continue }
+            Stop-Process -InputObject $process -Force -ErrorAction Stop
+            [void]$process.WaitForExit(500)
             $stopped++
         } catch { }
     }
     Write-Log ('dc stop: terminated {0}/{1} process(es)' -f $stopped, $procs.Count)
-    return $true
+    return ($stopped -eq $procs.Count)
 }
 
 # ---- 图标 ----
-# 双状态图标是生成物（不入库）：左半 GemLatch（四芒星），右半 Desktop Commander（>）
+# 双状态图标是生成物（不入库）：20B 右上与左下显示网关和隧道，左上与右下显示 Remote
 $glIconKeys = @('online', 'local', 'alert', 'offline')
 $dcIconKeys = @('on', 'starting', 'off')
 $iconNames = @()
@@ -349,7 +306,7 @@ if ($missingIcons.Count -gt 0 -and (Test-Path -LiteralPath $renderer)) {
         & $renderer -OutDir $AppDir | Out-Null
         Write-Log ('icons rendered on demand ({0} missing)' -f $missingIcons.Count)
     } catch {
-        Write-Log ('icon render failed: {0}' -f $_.Exception.Message)
+        Write-Log 'icon render failed'
     }
 }
 
@@ -422,337 +379,294 @@ $notify.Icon    = $script:Icons['offline-off']
 $notify.Text    = 'GemLatch：检测中'
 $notify.Visible = $true
 
-$menu = [System.Windows.Forms.ContextMenuStrip]::new()
-$menu.ShowImageMargin = $false
 
-$miStatus    = [System.Windows.Forms.ToolStripMenuItem]::new('状态：检测中')
-$miStatus.Enabled = $false
-$miHealth    = [System.Windows.Forms.ToolStripMenuItem]::new('gemlatch：检测中')
-$miHealth.Enabled = $false
-$miDcHealth  = [System.Windows.Forms.ToolStripMenuItem]::new('Desktop Commander：检测中')
-$miDcHealth.Enabled = $false
-$miMcp       = [System.Windows.Forms.ToolStripMenuItem]::new('复制私密 MCP URL')
-$miUrl       = [System.Windows.Forms.ToolStripMenuItem]::new('复制公网地址')
-$miPanel     = [System.Windows.Forms.ToolStripMenuItem]::new('打开 ngrok 面板 (127.0.0.1:4040)')
-$miSep1      = [System.Windows.Forms.ToolStripSeparator]::new()
-$miStart     = [System.Windows.Forms.ToolStripMenuItem]::new('启动 GemLatch（网关 + 隧道）')
-$miStop      = [System.Windows.Forms.ToolStripMenuItem]::new('停止 GemLatch')
-$miRestart   = [System.Windows.Forms.ToolStripMenuItem]::new('重启 GemLatch')
-$miSepDc     = [System.Windows.Forms.ToolStripSeparator]::new()
-$miDcStart   = [System.Windows.Forms.ToolStripMenuItem]::new('启动 Desktop Commander')
-$miDcStop    = [System.Windows.Forms.ToolStripMenuItem]::new('停止 Desktop Commander')
-$miDcRestart = [System.Windows.Forms.ToolStripMenuItem]::new('重启 Desktop Commander')
-$miDcLog     = [System.Windows.Forms.ToolStripMenuItem]::new('查看 Desktop Commander 日志')
-$miSep2      = [System.Windows.Forms.ToolStripSeparator]::new()
-$miWorkspace = [System.Windows.Forms.ToolStripMenuItem]::new('打开工作区文件夹')
-$miRepo      = [System.Windows.Forms.ToolStripMenuItem]::new('打开 gemlatch 文件夹')
-$miLog       = [System.Windows.Forms.ToolStripMenuItem]::new('查看托盘日志')
-$miSep3      = [System.Windows.Forms.ToolStripSeparator]::new()
-$miRefresh   = [System.Windows.Forms.ToolStripMenuItem]::new('立即刷新')
-$miReload    = [System.Windows.Forms.ToolStripMenuItem]::new('重新加载配置')
-$miAuto      = [System.Windows.Forms.ToolStripMenuItem]::new('开机自动启动（托盘）')
-$miExit      = [System.Windows.Forms.ToolStripMenuItem]::new('退出（后台服务继续运行）')
+$Ui.Attach($notify)
+try {
+    $script:Task = Get-ScheduledTask -ErrorAction Stop | Where-Object {
+        @($_.Actions | Where-Object { $_.Arguments -match '(?i)(?:^|[\\/])gemlatch-tray\.ps1(?=["\s]|$)' }).Count -gt 0
+    } | Select-Object -First 1
+    $View.HasTask = [bool]$Task
+    $View.Login = $Task -and $Task.State -ne 'Disabled'
+} catch { Write-Log 'login task unavailable' }
 
-# ---- 开机自启：找到指向本脚本的计划任务 ----
-$script:TaskName = $null
-foreach ($t in @(Get-ScheduledTask)) {
-    $a = [string]$t.Actions.Arguments
-    if ($a -match 'gemlatch-tray\.ps1') { $script:TaskName = $t.TaskName; break }
+function Show-Notice([string]$Title, [string]$Message, [string]$Kind='Info') {
+    $notify.ShowBalloonTip(3500,$Title,$Message,[System.Windows.Forms.ToolTipIcon]$Kind)
 }
 
-$miAuto.CheckOnClick = $true
-$miAuto.Checked = $false
-if ($script:TaskName) {
-    try { if ((Get-ScheduledTask -TaskName $script:TaskName -ErrorAction Stop).State -ne 'Disabled') { $miAuto.Checked = $true } } catch { }
+function Publish-View {
+    $icon = $Icons["$($View.Pair)-$($View.RemoteIcon)"]
+    $Ui.Logo = $icon
+    $Ui.Update($View)
+    if ($icon -and $notify.Icon -ne $icon) { $notify.Icon = $icon }
+    $notify.Text = $View.Tip
 }
 
-$miAuto.add_Click({
-    if (-not $script:TaskName) { $miAuto.Checked = $false; return }
+function Request-Probe {
+    $script:NextPoll = [datetime]::MinValue
+}
+
+function Invoke-ServiceChange([string]$Command) {
+    $dc = $Command.StartsWith('dc')
+    $verb = $Command -replace '^(dc|group)',''
+    if (($dc -and $View.RemoteOperation) -or (-not $dc -and $View.Operation)) { return }
+    $script:Generation++
+    $ok = $false
     try {
-        if ($miAuto.Checked) { Enable-ScheduledTask  -TaskName $script:TaskName | Out-Null }
-        else                 { Disable-ScheduledTask -TaskName $script:TaskName | Out-Null }
-    } catch {
-        $miAuto.Checked = -not $miAuto.Checked
-    }
-})
+        if ($dc) {
+            $script:DcSuppressAuto = $verb -eq 'Stop'
+            if ($verb -ne 'Start' -and -not (Stop-DesktopCommander)) { throw 'Remote stop failed' }
+            if ($verb -ne 'Stop') {
+                $script:DcStartAttempts++
+                $script:DcLastAttempt = Get-Date
+                if (-not (Start-DesktopCommander)) { throw 'Remote start failed' }
+            }
+            $View.RemoteOperation = $verb.ToLowerInvariant()
+            $View.Remote = if ($verb -eq 'Stop') { 'stopping' } else { 'starting' }
+            $ok = $true
+        } else {
+            $script:SuppressAuto = $verb -eq 'Stop'
+            if ($verb -eq 'Start') {
+                $script:StartAttempts++
+                $script:LastAttempt = Get-Date
+                $ok = Start-GemLatch
+            } else { $ok = Stop-GemLatch }
+            if ($ok) {
+                $View.Operation = $verb.ToLowerInvariant()
+                $View.CanCopy = $false
+                $View.Gateway = $View.Tunnel = if ($verb -eq 'Stop') { 'stopping' } else { 'starting' }
+            }
+        }
+    } catch { Write-Log "$Command failed" }
+    if (-not $ok) { Show-Notice '操作失败' '请检查本机配置和托盘日志。' Warning }
+    else { Show-Notice 'GemLatch' $View.Tip }
+    Publish-View
+    Request-Probe
+}
 
-$miMcp.add_Click({
-    if ($script:McpUrl) {
-        try {
-            [System.Windows.Forms.Clipboard]::SetText($script:McpUrl)
-            $notify.ShowBalloonTip(3000, '已复制 MCP URL', '整条 URL 视为密码，不要发到公开场合。', [System.Windows.Forms.ToolTipIcon]::Info)
-        } catch { }
+# Complete service jobs before accepting a probe. A probe started before a change
+# must never re-enable controls or trigger another automatic start.
+function Update-Jobs {
+    if ($script:StopJob -and $script:StopJob.Handle.IsCompleted) {
+        $success = Complete-ScriptJob $script:StopJob
+        $script:StopJob = $null
+        $restart = $View.Operation -eq 'restart'
+        $View.Operation = ''
+        $script:Generation++
+        if (-not $success) {
+            $script:SuppressAuto = $true
+            Write-Log 'stop failed'
+            Show-Notice '停止失败' '请检查网关与隧道的状态。' Warning
+        } elseif ($restart) { Invoke-ServiceChange 'groupStart' }
+        Request-Probe
     }
-})
-$miUrl.add_Click({
-    if ($script:Tunnel) { try { [System.Windows.Forms.Clipboard]::SetText([string]$script:Tunnel.public_url) } catch { } }
-})
-$miPanel.add_Click({ Start-Process ('http://127.0.0.1:{0}' -f $script:Cfg.NgrokApiPort) })
-$miWorkspace.add_Click({ Start-Process explorer.exe $script:Cfg.Workspace })
-$miRepo.add_Click({ Start-Process explorer.exe $script:Cfg.RepoRoot })
-$miLog.add_Click({ Start-Process notepad.exe $StatusLog })
-$miRefresh.add_Click({ Update-Ui })
-$miReload.add_Click({
-    $script:Cfg = Get-Config
-    Write-Log 'config reloaded'
-    Update-Ui
-})
-$miStart.add_Click({
-    $script:SuppressAuto = $false
-    $script:StartAttempts = 0
-    if (Start-GemLatch) {
-        $notify.ShowBalloonTip(3000, 'GemLatch', '正在启动网关与隧道，通常 10-30 秒…', [System.Windows.Forms.ToolTipIcon]::Info)
-    } else {
-        $notify.ShowBalloonTip(4000, '启动失败', ('检查 {0}\scripts\start.ps1 与 config.json' -f $script:Cfg.RepoRoot), [System.Windows.Forms.ToolTipIcon]::Error)
+    if ($script:StartJob -and $script:StartJob.Handle.IsCompleted) {
+        $success = Complete-ScriptJob $script:StartJob
+        $script:StartJob = $null
+        $View.Operation = ''
+        $script:Generation++
+        $script:LastAttempt = Get-Date
+        if (-not $success) {
+            Write-Log 'start failed'
+            Show-Notice '网关或隧道启动失败' '请检查配置、端口占用和隧道授权。' Warning
+        }
+        Request-Probe
     }
-    Update-Ui
-})
-$miStop.add_Click({
-    if ([System.Windows.Forms.MessageBox]::Show('停止 GemLatch？网关和公网隧道都会断开，Gemini 将无法连接。', 'GemLatch', 'YesNo', 'Warning') -eq 'Yes') {
-        $script:SuppressAuto = $true
-        Stop-GemLatch | Out-Null
-        Update-Ui
+}
+
+function Receive-Probe($Result) {
+    Set-ProbeView $Result
+    if ($View.Operation -eq 'stop') {
+        if ($View.Gateway -ne 'off') { $View.Gateway='stopping' }
+        if ($View.Tunnel -ne 'off') { $View.Tunnel='stopping' }
+    } elseif ($View.Operation) {
+        if ($View.Gateway -ne 'online') { $View.Gateway='starting' }
+        if ($View.Tunnel -ne 'online') { $View.Tunnel='starting' }
     }
-})
-$miRestart.add_Click({
-    if ([System.Windows.Forms.MessageBox]::Show('重启 GemLatch？公网地址会短暂中断，MCP URL 可能变化。', 'GemLatch', 'YesNo', 'Question') -eq 'Yes') {
-        $script:SuppressAuto = $false
-        $script:StartAttempts = 0
-        $script:PendingRestart = $true
-        Stop-GemLatch | Out-Null
-        Update-Ui
+    if ($View.Operation) { $View.CanCopy = $false }
+    if ($View.RemoteOperation -in 'start','restart' -and $View.Remote -eq 'off' -and
+        ((Get-Date)-$DcLastAttempt).TotalSeconds -lt 3) { $View.Remote='starting' }
+    else { $View.RemoteOperation='' }
+    Publish-View
+
+    $state = "$($View.Gateway) $($View.Tunnel) $($View.Remote)"
+    if ($state -ne $script:Previous) {
+        Write-Log "state $state"
+        if ($script:Previous -and -not $View.Operation -and -not $View.RemoteOperation) {
+            $severity = if ($state -match 'lost|error') { 'Warning' } else { 'Info' }
+            Show-Notice 'GemLatch' $View.Tip $severity
+        }
+        $script:Previous = $state
     }
-})
-$miDcStart.add_Click({
-    $script:DcSuppressAuto = $false
-    $script:DcStartAttempts = 0
-    if (Start-DesktopCommander) {
-        $notify.ShowBalloonTip(3000, 'Desktop Commander', '正在后台启动 Remote Desktop Commander…', [System.Windows.Forms.ToolTipIcon]::Info)
-    } else {
-        $notify.ShowBalloonTip(4000, 'Desktop Commander 启动失败', '检查 node.exe 与托盘日志。', [System.Windows.Forms.ToolTipIcon]::Error)
+    if ($View.Gateway -eq 'online') { $script:StartAttempts=0 }
+    if ($View.Remote -eq 'online') { $script:DcStartAttempts=0 }
+    if ($script:Confirming) { return }
+    if ($View.Gateway -in 'off','error' -and -not $View.Operation -and $Cfg.AutoStart -and
+        -not $SuppressAuto -and $StartAttempts -lt 5 -and ((Get-Date)-$LastAttempt).TotalSeconds -ge 45) {
+        Invoke-ServiceChange 'groupStart'
     }
-    Update-Ui
-})
-$miDcStop.add_Click({
-    if ([System.Windows.Forms.MessageBox]::Show('停止 Desktop Commander Remote？', 'Desktop Commander', 'YesNo', 'Warning') -eq 'Yes') {
-        $script:DcSuppressAuto = $true
-        Stop-DesktopCommander | Out-Null
-        Update-Ui
+    if ($View.Remote -eq 'off' -and -not $View.RemoteOperation -and $Cfg.DesktopCommanderAutoStart -and
+        -not $DcSuppressAuto -and $DcStartAttempts -lt 5 -and ((Get-Date)-$DcLastAttempt).TotalSeconds -ge 45) {
+        Invoke-ServiceChange 'dcStart'
     }
+}
+
+$probeWorker = [powershell]::Create()
+$script:Pending = $null
+
+function Update-Tray {
+    Update-Jobs
+    if ($script:Pending) {
+        if (-not $script:Pending.IsCompleted) { return }
+        $result = $null
+        try { $result = $probeWorker.EndInvoke($script:Pending) | Select-Object -Last 1 }
+        catch { Write-Log 'probe failed' }
+        $script:Pending = $null
+        if ($script:ProbeGeneration -eq $script:Generation) {
+            if ($result -and $result.Gateway) { Receive-Probe $result }
+            else {
+                $View.Gateway=$View.Tunnel=$View.Remote='unknown'
+                $View.CanCopy=$View.Refreshing=$false
+                Publish-View
+            }
+        }
+    }
+    if ((Get-Date) -lt $script:NextPoll) { return }
+    $fast = $View.Operation -or $View.RemoteOperation -or $View.Remote -in 'connecting','starting'
+    $ms = if ($fast) { 1000 } else { $Cfg.PollMs }
+    $script:NextPoll = (Get-Date).AddMilliseconds($ms)
+    $script:ProbeGeneration = $script:Generation
+    $probeWorker.Commands.Clear()
+    $probeWorker.Streams.ClearStreams()
+    [void]$probeWorker.AddScript('param($path,$config) . $path; Get-TrayProbe $config')
+    [void]$probeWorker.AddArgument((Join-Path $AppDir 'probe.ps1')).AddArgument($Cfg)
+    $script:Pending = $probeWorker.BeginInvoke()
+}
+
+function Open-Panel { Start-Process ('http://127.0.0.1:{0}' -f $Cfg.NgrokApiPort) }
+
+# Old host output can include full endpoints, and Remote pairing codes can
+# occupy a line of their own. Only pass recognized events to Notepad.
+function Get-LogSummary([string]$Path,[bool]$Remote) {
+    foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8 -Tail 500) {
+        if ($Remote) {
+            $event = Get-RemoteEvent ($line -replace '^[^a-zA-Z]+','')
+            if ($event) { 'Remote  ·  ' + [GemLatch.Snapshot]::Label($event) }
+        } elseif ($line -match '^\[\d\d-\d\d \d\d:\d\d:\d\d\] (?:state (?:[a-z]+ ){2}[a-z]+|tray started|config reloaded|(?:dc )?(?:start|stop) (?:launched|failed|error|aborted: missing file)|dc stop: terminated \d+/\d+ process\(es\)|command [a-z]+ failed|probe failed|tick failed at \d+|login task unavailable|config parse failed)$') {
+            $line
+        }
+    }
+}
+
+function Open-LogSummary([bool]$Remote) {
+    $files = if ($Remote) {
+        foreach ($name in 'desktop-commander.stdout.log','desktop-commander.stderr.log') {
+            Join-Path $Cfg.RepoRoot ".runtime\$name"
+        }
+    } else { $StatusLog }
+    $summary = @('GemLatch  ·  最近的状态事件（已隐藏原始输出与凭据）','')
+    foreach ($path in $files) {
+        if (Test-Path -LiteralPath $path) {
+            $summary += [IO.Path]::GetFileName($path)
+            $summary += @(Get-LogSummary $path $Remote)
+        }
+    }
+    $file = Join-Path $AppDir $(if ($Remote) { 'remote-view.log' } else { 'tray-view.log' })
+    $summary | Set-Content -LiteralPath $file -Encoding UTF8
+    Start-Process notepad.exe ('"'+$file+'"')
+}
+
+function Invoke-TrayCommand([string]$Command) {
+    switch -Regex ($Command) {
+        '^(group|dc)(Start|Stop|Restart)$' {
+            if (-not $Command.EndsWith('Start')) {
+                $script:Confirming = $true
+                try { if (-not $Ui.Confirm($Command)) { return } }
+                finally { $script:Confirming = $false }
+            }
+            if ($Command.StartsWith('dc')) { $script:DcStartAttempts=0 } else { $script:StartAttempts=0 }
+            Invoke-ServiceChange $Command
+        }
+        '^private$' {
+            if (-not $View.CanCopy) { return }
+            $endpoint = Read-PrivateEndpoint $Cfg.RepoRoot $Origin
+            if (-not $endpoint) { Request-Probe; Show-Notice '地址已变化' '请刷新后重试。' Warning; return }
+            [Windows.Forms.Clipboard]::SetText($endpoint)
+            Show-Notice '已复制私密 MCP 地址' '地址包含密钥，请勿公开分享。'
+        }
+        '^public$' {
+            if ($Origin -and $View.Tunnel -eq 'online') {
+                [Windows.Forms.Clipboard]::SetText($Origin)
+                Show-Notice '已复制公网地址' '仅包含公网域名。'
+            }
+        }
+        '^panel$' { Open-Panel }
+        '^workspace$' { Start-Process explorer.exe ('"'+$Cfg.Workspace+'"') }
+        '^repo$' { Start-Process explorer.exe ('"'+$Cfg.RepoRoot+'"') }
+        '^log$' { Open-LogSummary $false }
+        '^dcLog$' { Open-LogSummary $true }
+        '^refresh$' { $View.Refreshing=$true; Publish-View; Request-Probe
+            $Ui.Root.Show($script:MenuAnchor) }
+        '^reload$' {
+            if ($View.Operation -or $View.RemoteOperation) { Show-Notice '正在启停服务' '请稍后重新加载配置。'; return }
+            $script:Cfg = Get-Config
+            $script:Generation++
+            $View.Port=$Cfg.Port
+            $View.ApiPort=$Cfg.NgrokApiPort
+            $View.Gateway=$View.Tunnel=$View.Remote='checking'
+            $View.CanCopy=$false
+            $script:Origin=''
+            Publish-View
+            Request-Probe
+            Write-Log 'config reloaded'
+            Show-Notice '已重新加载配置' '正在刷新服务状态。'
+        }
+        '^login$' {
+            if (-not $Task) { return }
+            if ($View.Login) { $Task | Disable-ScheduledTask -ErrorAction Stop | Out-Null }
+            else { $Task | Enable-ScheduledTask -ErrorAction Stop | Out-Null }
+            $View.Login = -not $View.Login
+            Publish-View
+        }
+        '^(dark|light|system)$' {
+            [IO.File]::WriteAllText($ThemeFile,$Command)
+            $Ui.Theme=$Command
+            $Ui.Prepare()
+        }
+        '^exit$' { $timer.Stop(); $context.ExitThread() }
+    }
+}
+
+$Ui.add_Command({
+    param($key)
+    try { Invoke-TrayCommand $key }
+    catch { Write-Log "command $key failed"; Show-Notice '操作失败' '请检查配置和当前用户权限。' Warning }
 })
-$miDcRestart.add_Click({
-    $script:DcSuppressAuto = $false
-    $script:DcStartAttempts = 0
-    Stop-DesktopCommander | Out-Null
-    Start-Sleep -Milliseconds 400
-    Start-DesktopCommander | Out-Null
-    Update-Ui
+$Ui.Root.add_Opened({ $script:MenuAnchor=$Ui.Root.Location })
+$Ui.add_Refresh({ Request-Probe })
+$Ui.add_ActivatePanel({
+    if ($View.Tunnel -eq 'online') { Open-Panel }
+    else { Start-Process explorer.exe ('"'+$Cfg.RepoRoot+'"') }
 })
-$miDcLog.add_Click({
-    if (Test-Path -LiteralPath $script:DcStdoutLog) { Start-Process notepad.exe $script:DcStdoutLog }
-    elseif (Test-Path -LiteralPath $script:DcStderrLog) { Start-Process notepad.exe $script:DcStderrLog }
-    else { Start-Process notepad.exe $StatusLog }
+$timer = [Windows.Forms.Timer]::new()
+$timer.Interval = 180
+$timer.add_Tick({
+    try { Update-Tray }
+    catch { Write-Log ('tick failed at {0}' -f $_.InvocationInfo.ScriptLineNumber) }
 })
-$miExit.add_Click({
+try {
+    Write-Log 'tray started'
+    Publish-View
+    Update-Tray
+    $timer.Start()
+    [Windows.Forms.Application]::Run($context)
+} finally {
+    $timer.Dispose()
     $notify.Visible = $false
     $notify.Dispose()
-    $context.ExitThread()
-})
-
-$notify.add_DoubleClick({
-    if ($script:Tunnel) { Start-Process ('http://127.0.0.1:{0}' -f $script:Cfg.NgrokApiPort) }
-    else { Start-Process explorer.exe $script:Cfg.RepoRoot }
-})
-
-$menu.Items.AddRange([System.Windows.Forms.ToolStripItem[]]@(
-    $miStatus, $miHealth, $miDcHealth, $miMcp, $miUrl, $miPanel, $miSep1,
-    $miStart, $miStop, $miRestart, $miSepDc,
-    $miDcStart, $miDcStop, $miDcRestart, $miDcLog, $miSep2,
-    $miWorkspace, $miRepo, $miLog, $miSep3,
-    $miRefresh, $miReload, $miAuto, $miExit
-))
-$notify.ContextMenuStrip = $menu
-
-# ---- 状态刷新 ----
-function Update-Ui {
-    if (Complete-ScriptJob $script:StartJob 'start') {
-        $script:StartJob = $null
-        $script:LastAttempt = Get-Date
-        # 启动刚结束的这段时间里状态会抖动（网关先起、隧道后通），不弹警告
-        $script:GraceUntil = (Get-Date).AddSeconds(25)
-    }
-    if (Complete-ScriptJob $script:StopJob 'stop') {
-        $script:StopJob = $null
-        if ($script:PendingRestart) {
-            $script:PendingRestart = $false
-            Start-Sleep -Milliseconds 400
-            Start-GemLatch | Out-Null
-        }
-    }
-
-    $starting = Test-JobRunning $script:StartJob
-    $stopping = Test-JobRunning $script:StopJob
-
-    $script:Health = Test-Health
-    $script:Tunnel = Get-TunnelInfo
-    $script:McpUrl = Get-McpUrl
-    $gw            = @(Get-GatewayProcesses)
-    $dcProcs       = @(Get-DesktopCommanderProcesses)
-    $dcPrev        = $script:DcState
-    $script:DcState = Get-DesktopCommanderState -Procs $dcProcs
-    $prev          = $script:State
-    $port          = $script:Cfg.Port
-
-    if ($script:Health) {
-        if ($script:Tunnel) { $script:State = 'online' } else { $script:State = 'local' }
-    } elseif ($script:Tunnel) {
-        $script:State = 'alert'
-    } else {
-        $script:State = 'offline'
-    }
-    if ($starting -and $script:State -eq 'offline') { $script:State = 'starting' }
-
-    $hostPart = ''
-    if ($script:Tunnel) { $hostPart = ([string]$script:Tunnel.public_url) -replace '^https?://', '' }
-    $dcTag = switch ($script:DcState) {
-        'running'  { 'DC 运行中' }
-        'starting' { 'DC 启动中' }
-        default    { 'DC 未运行' }
-    }
-
-    $glIconKey = if ($script:State -eq 'starting') { 'local' } else { $script:State }
-    $dcIconKey = switch ($script:DcState) {
-        'running'  { 'on' }
-        'starting' { 'starting' }
-        default    { 'off' }
-    }
-    $pairIcon = $script:Icons["$glIconKey-$dcIconKey"]
-    if (-not $pairIcon) { $pairIcon = $script:Icons['offline-off'] }
-    $notify.Icon = $pairIcon
-
-    switch ($script:State) {
-        'online' {
-            $tip = "GemLatch 在线 · $dcTag"
-            if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-            $notify.Text   = $tip
-            $miStatus.Text = '状态：正常（网关 + 隧道）'
-        }
-        'local' {
-            $tip = "GemLatch 仅本地 · $dcTag"
-            if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-            $notify.Text   = $tip
-            $miStatus.Text = '状态：仅本地（Gemini 连不上）'
-        }
-        'alert' {
-            $tip = "GemLatch 网关异常 · $dcTag"
-            if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-            $notify.Text   = $tip
-            $miStatus.Text = '状态：隧道在，网关没响应'
-        }
-        'starting' {
-            $tip = "GemLatch 启动中 · $dcTag"
-            if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-            $notify.Text   = $tip
-            $miStatus.Text = '状态：启动中…'
-        }
-        default {
-            $tip = "GemLatch 未运行 · $dcTag"
-            if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-            $notify.Text   = $tip
-            $miStatus.Text = '状态：未运行'
-        }
-    }
-
-    switch ($script:DcState) {
-        'running' {
-            $miDcHealth.Text    = "Desktop Commander：运行中（$($dcProcs.Count) 进程）"
-            $miDcHealth.Enabled = $true
-        }
-        'starting' {
-            $miDcHealth.Text    = 'Desktop Commander：启动中…'
-            $miDcHealth.Enabled = $false
-        }
-        default {
-            $miDcHealth.Text    = 'Desktop Commander：未运行'
-            $miDcHealth.Enabled = $false
-        }
-    }
-    $miDcStart.Enabled   = ($script:DcState -eq 'offline')
-    $miDcStop.Enabled    = ($script:DcState -ne 'offline')
-    $miDcRestart.Enabled = $true
-    $miDcLog.Enabled     = (Test-Path -LiteralPath $script:DcStdoutLog) -or (Test-Path -LiteralPath $script:DcStderrLog)
-
-    if ($script:Health) {
-        $miHealth.Text    = "gemlatch 127.0.0.1:$port：ok（$($script:Health.tools) 工具 / v$($script:Health.version)）"
-        $miHealth.Enabled = $true
-    } elseif ($gw.Count -gt 0) {
-        $miHealth.Text    = "gemlatch 127.0.0.1:$port：进程在，健康检查无响应"
-        $miHealth.Enabled = $false
-    } else {
-        $miHealth.Text    = "gemlatch 127.0.0.1:$port：未运行"
-        $miHealth.Enabled = $false
-    }
-
-    $miMcp.Enabled = [bool]($script:McpUrl -and $script:Health)
-    if (-not $script:McpUrl) { $miMcp.Text = '复制私密 MCP URL（尚未生成）' }
-    elseif (-not $script:Health) { $miMcp.Text = '复制私密 MCP URL（网关未就绪）' }
-    else { $miMcp.Text = '复制私密 MCP URL' }
-
-    $miUrl.Enabled = [bool]$script:Tunnel
-    $miUrl.Text    = if ($script:Tunnel) { '复制公网地址：' + $hostPart } else { '复制公网地址（当前无地址）' }
-
-    $busy = $starting -or $stopping
-    $quiet = $busy
-    if ($script:GraceUntil -and (Get-Date) -lt $script:GraceUntil) { $quiet = $true }
-    $miStart.Enabled   = -not $busy -and ($script:State -ne 'online')
-    $miStop.Enabled    = -not $busy
-    $miRestart.Enabled = -not $busy
-
-    if ($prev -ne $script:State) {
-        Write-Log ('state {0} -> {1} (health={2}, tunnel={3}, gw={4})' -f $prev, $script:State, [bool]$script:Health, [bool]$script:Tunnel, $gw.Count)
-        switch ($script:State) {
-            'online'  { $notify.ShowBalloonTip(3000, 'GemLatch 已上线', ('公网 MCP 就绪：{0}' -f $hostPart), [System.Windows.Forms.ToolTipIcon]::Info) }
-            'local'   { if (-not $quiet) { $notify.ShowBalloonTip(4000, '网关就绪但隧道未通', 'Gemini 现在连不上，检查 ngrok 是否正常。', [System.Windows.Forms.ToolTipIcon]::Warning) } }
-            'alert'   { if (-not $quiet) { $notify.ShowBalloonTip(4000, '网关没有响应', ('隧道在，但 127.0.0.1:{0} 没服务，公网访问会 502。' -f $port), [System.Windows.Forms.ToolTipIcon]::Warning) } }
-            'offline' { if (-not $quiet -and $prev -ne 'starting') { $notify.ShowBalloonTip(3000, 'GemLatch 已停止', '网关与隧道都不在了。', [System.Windows.Forms.ToolTipIcon]::Warning) } }
-        }
-    }
-
-    if ($script:Health) { $script:StartAttempts = 0 }
-
-    # 守护：健康检查不通时自动重试（最多 5 次，间隔 45 秒）；用户手动停止后不再干预
-    if (-not $script:Health -and -not $busy -and $script:Cfg.AutoStart -and -not $script:SuppressAuto -and $script:StartAttempts -lt 5) {
-        $canStart = $true
-        if ($script:LastAttempt) { $canStart = ((Get-Date) - $script:LastAttempt).TotalSeconds -ge 45 }
-        if ($canStart) { Start-GemLatch | Out-Null }
-    }
-
-    $dcQuiet = $false
-    if ($script:DcGraceUntil -and (Get-Date) -lt $script:DcGraceUntil) { $dcQuiet = $true }
-    if ($dcPrev -ne $script:DcState) {
-        Write-Log ('dc state {0} -> {1} (procs={2})' -f $dcPrev, $script:DcState, $dcProcs.Count)
-        switch ($script:DcState) {
-            'running' { $notify.ShowBalloonTip(3000, 'Desktop Commander 已运行', 'Remote Desktop Commander 已就绪。', [System.Windows.Forms.ToolTipIcon]::Info) }
-            'offline' { if (-not $dcQuiet -and $dcPrev -eq 'running') { $notify.ShowBalloonTip(3000, 'Desktop Commander 已停止', 'Remote Desktop Commander 进程已退出。', [System.Windows.Forms.ToolTipIcon]::Warning) } }
-        }
-    }
-    if ($script:DcState -eq 'running') { $script:DcStartAttempts = 0 }
-    if ($script:DcState -eq 'offline' -and $script:Cfg.DesktopCommanderAutoStart -and -not $script:DcSuppressAuto -and $script:DcStartAttempts -lt 5) {
-        $canStartDc = $true
-        if ($script:DcLastAttempt) { $canStartDc = ((Get-Date) - $script:DcLastAttempt).TotalSeconds -ge 45 }
-        if ($canStartDc) { Start-DesktopCommander | Out-Null }
-    }
+    $Ui.Dispose()
+    foreach ($icon in $Icons.Values) { $icon.Dispose() }
+    $probeWorker.Dispose()
+    $context.Dispose()
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
 }
-
-# ---- 启动 ----
-Write-Log ('tray start, repo={0} workspace={1} port={2} autostart={3} dcAutostart={4}' -f $script:Cfg.RepoRoot, $script:Cfg.Workspace, $script:Cfg.Port, $script:Cfg.AutoStart, $script:Cfg.DesktopCommanderAutoStart)
-
-$timer = [System.Windows.Forms.Timer]::new()
-$timer.Interval = [int]$script:Cfg.PollMs
-if ($timer.Interval -lt 1000) { $timer.Interval = 1000 }
-$timer.add_Tick({ Update-Ui })
-
-Update-Ui
-Remove-Item -LiteralPath $ErrorLog -Force -ErrorAction SilentlyContinue
-$timer.Start()
-[System.Windows.Forms.Application]::Run($context)

@@ -9,8 +9,9 @@ current-mcp-url.txt
 .DS_Store
 Thumbs.db
 
-# scripts/tray: 生成物与本机配置（源码只有 gemlatch-tray.ps1 / render-icons.ps1）
+# scripts/tray: 生成物与本机配置
 scripts/tray/config.json
+scripts/tray/appearance.txt
 scripts/tray/*.ico
 scripts/tray/preview-*.png
 scripts/tray/icon-check.txt

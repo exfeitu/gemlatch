@@ -1,5 +1,20 @@
 # Changelog / 更新说明
 
+## 0.6.2 (2026-12-26)
+
+### Windows 托盘
+
+- Windows 压缩包现包含可选的托盘入口和 20B 极光飞矢图标源文件。首次运行默认不自动启动服务，已有配置保持不变。
+- 左键单击或右键可打开紧凑菜单，双击保留原有行为。菜单支持浅色、深色和跟随系统。
+- 分别显示本地网关、ngrok 隧道和 Desktop Commander Remote 的状态。网关和隧道一起管理，Remote 独立管理。
+- 托盘启动服务时不写入剪贴板。仅在手动复制且地址与当前隧道匹配时提供私密 MCP 地址，日志菜单只显示脱敏摘要。
+
+### Windows tray
+
+- The Windows archive includes the optional tray and 20B icon source. Existing settings are preserved. New installations start with automatic service startup disabled.
+- See gateway, ngrok tunnel and Desktop Commander Remote status separately. Start or stop the gateway and tunnel together, and manage Remote independently.
+- Starting from the tray no longer copies a private MCP endpoint. Explicit copying requires a matching active tunnel. Log views show sanitized events.
+
 ## 0.6.1 (2026-12-10)
 
 ### 🐛 稳定性与边界问题修复
