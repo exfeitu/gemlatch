@@ -565,7 +565,7 @@ impl SandboxPath {
     fn ensure_not_in_read_mount(&self, path: &Path) -> Result<(), SandboxError> {
         if self.read_roots.iter().any(|mount| {
             mount.root != self.root
-                && path_covers(&self.root, &mount.root)
+                && (path_covers(&self.root, &mount.root) || self.is_in_write_root(path))
                 && path_covers(&mount.root, path)
         }) {
             return Err(SandboxError::OutsideRoot(path.to_path_buf()));

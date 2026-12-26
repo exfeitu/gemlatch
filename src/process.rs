@@ -27,6 +27,20 @@ use tokio_util::sync::CancellationToken;
 const HEAD_BYTES: usize = 8 * 1024;
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Start a noninteractive Git command even when the caller has no console.
+pub fn background_git() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut command = std::process::Command::new("git");
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    std::process::Command::new("git")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureMode {
     #[default]
@@ -140,7 +154,8 @@ pub async fn run_with_capture(
     // Also kill descendants after normal completion, even if they closed their
     // inherited pipes and outlived their parent. Windows closes the job here;
     // Drop does the same if any earlier operation errors or the future is dropped.
-    tree.terminate()?;
+    // Cleanup is best effort so a kill failure cannot discard the child's result.
+    let _ = tree.terminate();
     let (timed_out, cancelled) = match completion {
         Completion::Finished(result) => {
             result?;
@@ -320,7 +335,7 @@ mod platform {
         SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
 
     use super::*;
@@ -335,6 +350,30 @@ mod platform {
             drop(self.job.take());
             Ok(())
         }
+    }
+
+    fn creation_flags(command: &Command) -> u32 {
+        // Tokio replaces the flags at spawn. Keep cmd attached for chcp.
+        let program = std::path::Path::new(command.as_std().get_program());
+        match program.file_name() {
+            Some(name)
+                if name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe") =>
+            {
+                CREATE_SUSPENDED | CREATE_NO_WINDOW
+            }
+            _ => CREATE_SUSPENDED,
+        }
+    }
+
+    #[test]
+    fn git_runs_without_console_while_cmd_keeps_its_code_page() {
+        for program in ["git", r"C:\Program Files\Git\cmd\GIT.EXE"] {
+            assert_eq!(
+                creation_flags(&Command::new(program)),
+                CREATE_SUSPENDED | CREATE_NO_WINDOW
+            );
+        }
+        assert_eq!(creation_flags(&Command::new("cmd.exe")), CREATE_SUSPENDED);
     }
 
     // OwnedHandle's destructor supplies the kill-on-close RAII semantics even
@@ -362,9 +401,7 @@ mod platform {
         }
         let guard = TreeGuard { job: Some(job) };
         // The primary thread must not execute user code before assignment.
-        // Do not request CREATE_NO_WINDOW: it detaches cmd from a console and
-        // makes chcp ineffective, leaving redirected built-in output in OEM/ACP.
-        command.creation_flags(CREATE_SUSPENDED);
+        command.creation_flags(creation_flags(command));
         let child = command.spawn()?;
         let process = child
             .raw_handle()
@@ -433,16 +470,17 @@ mod platform {
 
     impl TreeGuard {
         pub(super) fn terminate(&mut self) -> io::Result<()> {
-            if let Some(group) = self.process_group {
+            if let Some(group) = self.process_group.take() {
                 // SAFETY: a strictly positive child PID names its newly created
                 // group. A negative PID sends SIGKILL to the entire group.
                 if unsafe { libc::kill(-group, libc::SIGKILL) } == -1 {
                     let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::ESRCH) {
+                    // A group that has exited (ESRCH) or cannot be signaled
+                    // (EPERM, possible with Chrome helpers on macOS) is non-fatal.
+                    if !is_ignorable_kill_errno(error.raw_os_error()) {
                         return Err(error);
                     }
                 }
-                self.process_group = None;
             }
             Ok(())
         }
@@ -452,6 +490,10 @@ mod platform {
         fn drop(&mut self) {
             let _ = self.terminate();
         }
+    }
+
+    fn is_ignorable_kill_errno(errno: Option<i32>) -> bool {
+        matches!(errno, Some(libc::ESRCH | libc::EPERM))
     }
 
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, TreeGuard)> {
@@ -468,6 +510,35 @@ mod platform {
                 process_group: Some(process_group),
             },
         ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn kill_errno_classification() {
+            assert!(is_ignorable_kill_errno(Some(libc::ESRCH)));
+            assert!(is_ignorable_kill_errno(Some(libc::EPERM)));
+            assert!(!is_ignorable_kill_errno(Some(libc::EINVAL)));
+            assert!(!is_ignorable_kill_errno(Some(libc::EIO)));
+            assert!(!is_ignorable_kill_errno(None));
+        }
+
+        #[tokio::test]
+        async fn terminate_clears_process_group() {
+            let mut command = Command::new("sleep");
+            command.arg("30").kill_on_drop(true);
+            let (mut child, mut tree) = spawn(&mut command).unwrap();
+            assert!(tree.process_group.is_some());
+
+            tree.terminate().unwrap();
+            assert_eq!(tree.process_group, None);
+            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .expect("process group did not terminate")
+                .unwrap();
+        }
     }
 }
 

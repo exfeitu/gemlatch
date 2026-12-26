@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use chrono::{SecondsFormat, Utc};
+use crate::clock::{SecondsFormat, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -22,10 +23,17 @@ const MAX_TASK_HISTORY: usize = 20;
 const MAX_RECENT_TOOLS: usize = 16;
 const MAX_REPORT_SUMMARY_BYTES: usize = 8 * 1024;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
+pub fn prompt_omitted_bytes(prompt: &str) -> usize {
+    if prompt.len() <= MAX_PROMPT_BYTES {
+        return 0;
+    }
+    prompt.len() - prompt.floor_char_boundary(MAX_PROMPT_BYTES - "\n[prompt truncated]".len())
+}
 pub const DEFAULT_ACCEPTANCE_TIMEOUT_SEC: u64 = 180;
 pub const MAX_ACCEPTANCE_TIMEOUT_SEC: u64 = 600;
 pub const DEFAULT_MAX_ACCEPTANCE_RETRIES: u32 = 3;
 pub const MAX_ACCEPTANCE_RETRIES_LIMIT: u32 = 10;
+pub const MAX_CONCURRENT_TASKS: usize = 8;
 
 fn default_acceptance_timeout_sec() -> u64 {
     DEFAULT_ACCEPTANCE_TIMEOUT_SEC
@@ -128,8 +136,8 @@ impl TaskTemplate {
 
 pub(crate) fn result_delimiters(nonce: &str) -> (String, String) {
     (
-        format!("<<<GL_RESULT_{nonce}>>>"),
-        format!("<<<END_GL_RESULT_{nonce}>>>"),
+        format!("[[[GL_RESULT_{nonce}]]]"),
+        format!("[[[END_GL_RESULT_{nonce}]]]"),
     )
 }
 
@@ -141,6 +149,8 @@ pub struct AcceptanceCommandResult {
     pub timed_out: bool,
     pub duration_ms: u64,
     pub output_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::verification_cache::VerificationReceipt>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -220,6 +230,10 @@ pub struct TaskRecord {
     pub max_acceptance_retries: u32,
     #[serde(default)]
     pub acceptance_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_pending: Option<u32>,
+    #[serde(default)]
+    pub prompt_truncated_bytes: usize,
     #[serde(default)]
     pub acceptance_history: Vec<AcceptanceAttempt>,
     #[serde(default)]
@@ -228,6 +242,8 @@ pub struct TaskRecord {
     pub nonce: Option<String>,
     #[serde(default)]
     pub context_files: Vec<String>,
+    #[serde(default)]
+    pub auto_context: bool,
     #[serde(default)]
     pub allowed_write_globs: Vec<String>,
     #[serde(default)]
@@ -242,11 +258,23 @@ pub struct TaskRecord {
     pub batch_id: Option<String>,
     #[serde(default)]
     pub batch_index: Option<usize>,
+    #[serde(default)]
+    pub require_task_id: bool,
+    #[serde(default)]
+    pub depth: u32,
     pub created_at: String,
     pub claimed_at: Option<String>,
     pub updated_at: String,
     pub completed_at: Option<String>,
     pub report: Option<TaskReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_tool: Option<String>,
     #[serde(default)]
     pub seq: u64,
 }
@@ -274,6 +302,8 @@ pub struct SubmitTaskRequest {
     #[serde(default)]
     pub context_files: Vec<String>,
     #[serde(default)]
+    pub auto_context: bool,
+    #[serde(default)]
     pub allowed_write_globs: Vec<String>,
     #[serde(default)]
     pub forbidden_paths: Vec<String>,
@@ -291,6 +321,14 @@ pub struct SubmitTaskRequest {
     pub batch_id: Option<String>,
     #[serde(default)]
     pub batch_index: Option<usize>,
+    #[serde(default)]
+    pub allow_concurrent: bool,
+    #[serde(default)]
+    pub require_task_id: bool,
+    #[serde(default)]
+    pub depth: u32,
+    #[serde(default)]
+    pub wait_for_global_slot: bool,
     #[serde(default)]
     pub force: bool,
 }
@@ -322,6 +360,14 @@ pub struct FinalizeTaskRequest {
     pub abort_inflight: bool,
     #[serde(default)]
     pub approval_card: bool,
+    #[serde(default)]
+    pub actual_model: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub approval_tool: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -335,9 +381,23 @@ pub struct ToolTrace {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct McpHeartbeat {
     pub in_flight_calls: usize,
+    #[serde(default)]
+    pub completed_calls: u64,
+    #[serde(default)]
+    pub total_tool_duration_ms: u64,
+    #[serde(default)]
+    pub mcp_request_bytes: u64,
+    #[serde(default)]
+    pub mcp_response_bytes: u64,
+    #[serde(default)]
+    pub acceptance_in_flight: usize,
+    #[serde(default)]
+    pub acceptance_started_unix: u64,
     pub total_calls_for_task: u64,
     pub last_tool_name: Option<String>,
     pub last_activity_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_successful_business_tool_at: Option<String>,
     pub recent_tools: Vec<ToolTrace>,
 }
 
@@ -354,15 +414,52 @@ struct TaskStoreData {
     tasks: Vec<TaskRecord>,
 }
 
+// Active tasks and managed recovery references are never evicted by history retention.
+// Managed records are archived separately, with stable task-ID lookups.
+fn trim_history(data: &mut TaskStoreData) {
+    let mut excess = data
+        .tasks
+        .iter()
+        .filter(|t| !t.managed && t.status.is_terminal())
+        .count()
+        .saturating_sub(MAX_TASK_HISTORY);
+    data.tasks.retain(|t| {
+        if !t.managed && t.status.is_terminal() && excess > 0 {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn active_tasks_require_explicit_id(data: &TaskStoreData) -> bool {
+    let mut count = 0usize;
+    for task in &data.tasks {
+        if !task.status.is_terminal() {
+            if task.require_task_id {
+                return true;
+            }
+            count += 1;
+            if count > 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 struct BusState {
     data: TaskStoreData,
-    heartbeat: McpHeartbeat,
+    heartbeats: BTreeMap<String, McpHeartbeat>,
+    total_in_flight: usize,
     seq: u64,
 }
 
 pub struct TaskBus {
     sandbox: SandboxPath,
     state: Mutex<BusState>,
+    writer: Mutex<()>,
     notify_tx: watch::Sender<u64>,
     redactor: RwLock<Arc<Redactor>>,
     global_storage: Option<PathBuf>,
@@ -372,20 +469,21 @@ impl TaskBus {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, TaskBusError> {
         let sandbox = SandboxPath::new(root)?;
         let path = storage_path(&sandbox)?;
-        let mut data = match fs::read(&path) {
+        let mut data = match crate::budgets::read_file(&path, crate::budgets::TASK_STORE_BYTES) {
             Ok(bytes) => serde_json::from_slice::<TaskStoreData>(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => TaskStoreData::default(),
             Err(error) => return Err(error.into()),
         };
-        let excess = data.tasks.len().saturating_sub(MAX_TASK_HISTORY);
-        data.tasks.drain(..excess);
+        trim_history(&mut data);
         let initial_seq = data.tasks.iter().map(|task| task.seq).max().unwrap_or(0);
         let (notify_tx, _) = watch::channel(initial_seq);
         Ok(Self {
             sandbox,
+            writer: Mutex::new(()),
             state: Mutex::new(BusState {
                 data,
-                heartbeat: McpHeartbeat::default(),
+                heartbeats: BTreeMap::new(),
+                total_in_flight: 0,
                 seq: initial_seq,
             }),
             notify_tx,
@@ -427,8 +525,25 @@ impl TaskBus {
             .clone()
     }
 
+    pub fn write_fence_for_task(&self, task_id: &str) -> Result<WriteFence, TaskBusError> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let task = guard
+            .data
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| task.task_id == task_id)
+            .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        task_write_fence(&task.allowed_write_globs, &task.forbidden_paths)
+    }
+
     pub fn active_write_fence(&self) -> Result<WriteFence, TaskBusError> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
+        if active_tasks_require_explicit_id(&guard.data) {
+            return Err(TaskBusError::InvalidInput(
+                "task_id is required while concurrent tasks are active".into(),
+            ));
+        }
         match guard
             .data
             .tasks
@@ -441,19 +556,97 @@ impl TaskBus {
         }
     }
 
-    pub(crate) fn can_mutate_isolation(&self, branch: &str) -> bool {
-        self.state
-            .lock()
-            .expect("task bus mutex poisoned")
+    pub fn check_mutation_for_task(
+        &self,
+        task_id: Option<&str>,
+        isolation_branch: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        if let Some(id) = task_id {
+            let active = guard
+                .data
+                .tasks
+                .iter()
+                .rev()
+                .find(|task| task.task_id == id && !task.status.is_terminal());
+            if let Some(branch) = isolation_branch {
+                return match active {
+                    Some(task)
+                        if task.isolation_branch.as_deref() == Some(branch)
+                            && !task.template.is_some_and(TaskTemplate::is_read_only) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err("isolated workspace is awaiting review or cleanup"),
+                };
+            }
+            let Some(task) = active else {
+                return Err("task is no longer active");
+            };
+            if task.template.is_some_and(TaskTemplate::is_read_only) {
+                return Err(
+                    "read-only delegated tasks cannot mutate the workspace or run mutating commands",
+                );
+            }
+            return Ok(());
+        }
+        if active_tasks_require_explicit_id(&guard.data) {
+            return Err("task_id is required while concurrent tasks are active");
+        }
+        let active = guard
             .data
             .tasks
             .iter()
             .rev()
-            .find(|task| !task.status.is_terminal())
-            .is_some_and(|task| {
-                task.isolation_branch.as_deref() == Some(branch)
-                    && !task.template.is_some_and(TaskTemplate::is_read_only)
-            })
+            .find(|task| !task.status.is_terminal());
+        if let Some(branch) = isolation_branch {
+            return match active {
+                Some(task)
+                    if task.isolation_branch.as_deref() == Some(branch)
+                        && !task.template.is_some_and(TaskTemplate::is_read_only) =>
+                {
+                    Ok(())
+                }
+                _ => Err("isolated workspace is awaiting review or cleanup"),
+            };
+        }
+        if active.is_some_and(|task| task.template.is_some_and(TaskTemplate::is_read_only)) {
+            return Err(
+                "read-only delegated tasks cannot mutate the workspace or run mutating commands",
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_mutation(
+        &self,
+        isolation_branch: Option<&str>,
+    ) -> Result<(), &'static str> {
+        self.check_mutation_for_task(None, isolation_branch)
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.notify_tx.subscribe()
+    }
+
+    pub fn check_web_lead_main_mutation(&self) -> Result<(), Vec<String>> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let conflicting: Vec<String> = guard
+            .data
+            .tasks
+            .iter()
+            .filter(|task| !task.status.is_terminal() && task.isolation_branch.is_none())
+            .map(|task| task.task_id.clone())
+            .collect();
+        if conflicting.is_empty() {
+            Ok(())
+        } else {
+            Err(conflicting)
+        }
+    }
+
+    pub fn check_mutation_for_lead_main(&self) -> Result<(), Vec<String>> {
+        self.check_web_lead_main_mutation()
     }
 
     fn report_summary(&self, text: &str) -> String {
@@ -461,17 +654,110 @@ impl TaskBus {
         truncate_utf8(&safe, MAX_REPORT_SUMMARY_BYTES, "\n[summary truncated]")
     }
 
-    fn persist(&self, data: &TaskStoreData) -> Result<(), TaskBusError> {
+    fn archive_path(&self, task_id: &str) -> Result<PathBuf, TaskBusError> {
+        let store = match &self.global_storage {
+            Some(path) => path.clone(),
+            None => storage_path(&self.sandbox)?,
+        };
+        let dir = store.with_extension("archive");
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(TaskBusError::UnsafeStorage(dir));
+        }
+        Ok(dir.join(format!(
+            "{}.json",
+            crate::read_output::sha256_hex(task_id.as_bytes())
+        )))
+    }
+
+    fn archived(&self, task_id: &str) -> Result<TaskRecord, TaskBusError> {
+        let path = self.archive_path(task_id)?;
+        let bytes = match crate::budgets::read_file(&path, crate::budgets::TASK_STORE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(TaskBusError::NotFound(task_id.into()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let record: TaskRecord = serde_json::from_slice(&bytes)?;
+        if record.task_id != task_id || !record.status.is_terminal() {
+            return Err(TaskBusError::UnsafeStorage(path));
+        }
+        Ok(record)
+    }
+
+    // Writers hold the writer lock from reading the previous version to publication.
+    // Readers and heartbeat completions can still use the old state during disk I/O.
+    fn publish(
+        &self,
+        mut data: TaskStoreData,
+        seq: u64,
+        update: impl FnOnce(&mut BTreeMap<String, McpHeartbeat>),
+    ) -> Result<(), TaskBusError> {
+        self.persist(&mut data)?;
+        let mut state = self.state.lock().expect("task bus mutex poisoned");
+        let BusState {
+            data: state_data,
+            heartbeats,
+            seq: state_seq,
+            ..
+        } = &mut *state;
+        *state_data = data;
+        *state_seq = seq;
+        heartbeats.retain(|id, _| state_data.tasks.iter().any(|t| t.task_id == *id));
+        update(heartbeats);
+        self.notify_tx.send_replace(seq);
+        Ok(())
+    }
+
+    fn persist(&self, data: &mut TaskStoreData) -> Result<(), TaskBusError> {
         let redactor = self.redactor();
+        // Write immutable history first. The original store remains authoritative until
+        // its atomic replacement, so an interrupted migration can simply retry.
+        let mut keep_from = data.tasks.len();
+        let mut hot_bytes = 0usize;
+        for (index, task) in data.tasks.iter().enumerate().rev() {
+            let size = serde_json::to_vec(task)?.len();
+            if index + 1 < data.tasks.len()
+                && task.status.is_terminal()
+                && (hot_bytes.saturating_add(size) > 4 * 1024 * 1024
+                    || data.tasks.len() - index > MAX_TASK_HISTORY + 1)
+            {
+                break;
+            }
+            hot_bytes = hot_bytes.saturating_add(size);
+            keep_from = index;
+        }
+        if keep_from > 0 {
+            for task in &data.tasks[..keep_from] {
+                if !task.status.is_terminal() {
+                    continue;
+                }
+                let path = self.archive_path(&task.task_id)?;
+                fs::create_dir_all(path.parent().expect("archive parent"))?;
+                let mut safe = task.clone();
+                Self::redact_task(&redactor, &mut safe);
+                crate::runtime_state::write_atomic(
+                    &path,
+                    &crate::budgets::encode_json(&safe, crate::budgets::TASK_STORE_BYTES)?,
+                )?;
+            }
+            let mut index = 0;
+            data.tasks.retain(|task| {
+                let keep = index >= keep_from || !task.status.is_terminal();
+                index += 1;
+                keep
+            });
+        }
         let mut safe = data.clone();
         for task in &mut safe.tasks {
             Self::redact_task(&redactor, task);
         }
+        let bytes = crate::budgets::encode_json(&safe, crate::budgets::TASK_STORE_BYTES)?;
         if let Some(path) = &self.global_storage {
-            crate::runtime_state::write_json(path, &safe)?;
+            crate::runtime_state::write_atomic(path, &bytes)?;
             Ok(())
         } else {
-            persist_store(&self.sandbox, &safe)
+            persist_store(&self.sandbox, &bytes)
         }
     }
 
@@ -486,10 +772,40 @@ impl TaskBus {
         id: Option<String>,
         isolation_branch: Option<String>,
     ) -> Result<TaskRecord, TaskBusError> {
+        self.submit_checked(req, sandbox, id, isolation_branch, |_| Ok(()))
+    }
+
+    pub fn validate_submission(
+        req: &SubmitTaskRequest,
+    ) -> Result<(u64, u32, String), TaskBusError> {
+        if req.allow_concurrent && req.force {
+            return Err(TaskBusError::InvalidInput(
+                "force cannot be combined with allow_concurrent".into(),
+            ));
+        }
         task_write_fence(&req.allowed_write_globs, &req.forbidden_paths)?;
+        if req.template.is_some_and(TaskTemplate::is_read_only)
+            && (!req.allowed_write_globs.is_empty() || !req.forbidden_paths.is_empty())
+        {
+            return Err(TaskBusError::InvalidInput(
+                "read-only task templates cannot configure write rules".into(),
+            ));
+        }
+        if req.template.is_some_and(TaskTemplate::is_read_only)
+            && !req.acceptance_commands.is_empty()
+        {
+            return Err(TaskBusError::InvalidInput(
+                "read-only task templates cannot run acceptance commands".into(),
+            ));
+        }
         if req.prompt.trim().is_empty() {
             return Err(TaskBusError::InvalidInput(
                 "prompt must not be empty".into(),
+            ));
+        }
+        if req.acceptance_commands.len() > 16 {
+            return Err(TaskBusError::InvalidInput(
+                "at most 16 acceptance commands are allowed".into(),
             ));
         }
         for cmd in &req.acceptance_commands {
@@ -498,11 +814,6 @@ impl TaskBus {
                     "acceptance_commands must not be empty or contain NUL".into(),
                 ));
             }
-        }
-        if let Some(ref cwd) = req.acceptance_cwd {
-            crate::shell::resolve_cwd_with_sandbox(sandbox, Some(cwd)).map_err(|err| {
-                TaskBusError::InvalidInput(format!("invalid acceptance_cwd '{cwd}': {err}"))
-            })?;
         }
         let acceptance_timeout_sec = match req.acceptance_timeout_sec {
             Some(0) => {
@@ -532,36 +843,77 @@ impl TaskBus {
             }
         };
 
-        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        Ok((acceptance_timeout_sec, max_acceptance_retries, mode))
+    }
+
+    pub fn submit_checked(
+        &self,
+        req: SubmitTaskRequest,
+        sandbox: &SandboxPath,
+        id: Option<String>,
+        isolation_branch: Option<String>,
+        check: impl FnOnce(&TaskRecord) -> Result<(), TaskBusError>,
+    ) -> Result<TaskRecord, TaskBusError> {
+        let (acceptance_timeout_sec, max_acceptance_retries, mode) =
+            Self::validate_submission(&req)?;
+        if let Some(ref cwd) = req.acceptance_cwd {
+            crate::shell::resolve_cwd_with_sandbox(sandbox, Some(cwd)).map_err(|err| {
+                TaskBusError::InvalidInput(format!("invalid acceptance_cwd '{cwd}': {err}"))
+            })?;
+        }
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let timestamp = now();
         let mut next_seq = guard.seq;
+        drop(guard);
 
-        if let Some(active) = next_data
+        let active_count = next_data
             .tasks
-            .iter_mut()
-            .rev()
-            .find(|task| !task.status.is_terminal())
-        {
-            if !req.force {
-                return Err(TaskBusError::Conflict(active.task_id.clone()));
+            .iter()
+            .filter(|task| !task.status.is_terminal())
+            .count();
+        if req.allow_concurrent {
+            if active_count >= MAX_CONCURRENT_TASKS {
+                return Err(TaskBusError::Conflict(format!(
+                    "maximum concurrent active tasks ({MAX_CONCURRENT_TASKS}) reached"
+                )));
             }
-            next_seq = next_seq.saturating_add(1);
-            active.status = TaskStatus::Cancelled;
-            active.updated_at = timestamp.clone();
-            active.completed_at = Some(timestamp.clone());
-            active.seq = next_seq;
+        } else if active_count > 0 {
+            if !req.force {
+                let active_id = next_data
+                    .tasks
+                    .iter()
+                    .rev()
+                    .find(|task| !task.status.is_terminal())
+                    .expect("active task exists")
+                    .task_id
+                    .clone();
+                return Err(TaskBusError::Conflict(active_id));
+            }
+            for active in next_data
+                .tasks
+                .iter_mut()
+                .filter(|task| !task.status.is_terminal())
+            {
+                next_seq = next_seq.saturating_add(1);
+                active.acceptance_pending = None;
+                active.status = TaskStatus::Cancelled;
+                active.updated_at = timestamp.clone();
+                active.completed_at = Some(timestamp.clone());
+                active.seq = next_seq;
+            }
         }
 
         next_seq = next_seq.saturating_add(1);
         let (safe_prompt, prompt_redactions) = self
             .redactor()
             .redact_counted(TextKind::Source, &req.prompt);
+        let prompt = truncate_utf8(&safe_prompt, MAX_PROMPT_BYTES, "\n[prompt truncated]");
         let record = TaskRecord {
             task_id: id.unwrap_or_else(generate_task_id),
             mode,
             status: TaskStatus::Pending,
-            prompt: truncate_utf8(&safe_prompt, MAX_PROMPT_BYTES, "\n[prompt truncated]"),
             prompt_redactions,
             constraints: req.constraints,
             acceptance_criteria: req.acceptance_criteria,
@@ -570,6 +922,9 @@ impl TaskBus {
             acceptance_timeout_sec,
             max_acceptance_retries,
             acceptance_attempts: 0,
+            acceptance_pending: None,
+            prompt_truncated_bytes: prompt_omitted_bytes(&safe_prompt),
+            prompt,
             acceptance_history: Vec::new(),
             template: req.template,
             nonce: req
@@ -577,6 +932,7 @@ impl TaskBus {
                 .filter(|t| t.is_read_only())
                 .map(|_| generate_nonce()),
             context_files: req.context_files,
+            auto_context: req.auto_context,
             allowed_write_globs: req.allowed_write_globs,
             forbidden_paths: req.forbidden_paths,
             isolation_branch,
@@ -585,83 +941,137 @@ impl TaskBus {
             base_head: req.base_head,
             batch_id: req.batch_id,
             batch_index: req.batch_index,
+            require_task_id: req.require_task_id,
+            depth: req.depth,
             created_at: timestamp.clone(),
             claimed_at: None,
             updated_at: timestamp,
             completed_at: None,
             report: None,
+            actual_model: None,
+            error_code: None,
+            duration_ms: None,
+            approval_tool: None,
             seq: next_seq,
         };
+        // Reserve room for up to ten rounds of escaped command tails and the final report.
+        if serde_json::to_vec(&record)?.len() > 1024 * 1024
+            || serde_json::to_vec(&record.acceptance_commands)?.len() > 128 * 1024
+        {
+            return Err(TaskBusError::InvalidInput("task exceeds 1 MiB or commands exceed 128 KiB; shorten inputs to reserve completion space".into()));
+        }
+        check(&record)?;
         next_data.tasks.push(record.clone());
-        let mut excess = next_data
-            .tasks
-            .iter()
-            .filter(|task| !task.managed)
-            .count()
-            .saturating_sub(MAX_TASK_HISTORY);
-        next_data.tasks.retain(|task| {
-            if !task.managed && excess > 0 {
-                excess -= 1;
-                false
-            } else {
-                true
-            }
-        });
+        trim_history(&mut next_data);
 
-        self.persist(&next_data)?;
-        guard.data = next_data;
-        guard.seq = next_seq;
-        guard.heartbeat.total_calls_for_task = 0;
-        guard.heartbeat.last_tool_name = None;
-        guard.heartbeat.last_activity_at = None;
-        guard.heartbeat.recent_tools.clear();
-        let _ = self.notify_tx.send(next_seq);
+        let inserted_id = record.task_id.clone();
+        self.publish(next_data, next_seq, move |heartbeats| {
+            heartbeats.insert(inserted_id, McpHeartbeat::default());
+        })?;
         Ok(record)
     }
     pub fn claim_pending_task(
         &self,
         task_id: Option<&str>,
     ) -> Result<Option<TaskRecord>, TaskBusError> {
-        let mut guard = self.state.lock().expect("task bus mutex poisoned");
-        let mut next_data = guard.data.clone();
-        let index = match task_id {
-            Some(id) => next_data
-                .tasks
-                .iter()
-                .rposition(|task| task.task_id == id && !task.status.is_terminal()),
-            None => next_data
-                .tasks
-                .iter()
-                .rposition(|task| !task.status.is_terminal()),
-        };
-        let Some(index) = index else {
-            return Ok(None);
-        };
-        let task = &mut next_data.tasks[index];
-        let pending = task.status == TaskStatus::Pending;
+        self.claim_prepared(task_id, |task| Ok(task.clone()))
+    }
+
+    pub(crate) fn claim_prepared<T>(
+        &self,
+        task_id: Option<&str>,
+        prepare: impl FnOnce(&TaskRecord) -> Result<T, TaskBusError>,
+    ) -> Result<Option<T>, TaskBusError> {
+        let mut record =
+            {
+                let guard = self.state.lock().expect("task bus mutex poisoned");
+                if task_id.is_none() && active_tasks_require_explicit_id(&guard.data) {
+                    return Err(TaskBusError::InvalidInput(
+                        "task_id is required while concurrent tasks are active".into(),
+                    ));
+                }
+                let Some(task) =
+                    guard.data.tasks.iter().rev().find(|t| {
+                        !t.status.is_terminal() && task_id.is_none_or(|id| t.task_id == id)
+                    })
+                else {
+                    return Ok(None);
+                };
+                task.clone()
+            };
+        let version = record.seq;
+        let pending = record.status == TaskStatus::Pending;
         let needs_nonce =
-            task.nonce.is_none() && task.template.is_some_and(TaskTemplate::is_read_only);
-        let next_seq = guard.seq.saturating_add(1);
-        if pending || needs_nonce {
-            let timestamp = now();
-            if pending {
-                task.status = TaskStatus::Claimed;
-                task.claimed_at = Some(timestamp.clone());
-            }
-            if needs_nonce {
-                task.nonce = Some(generate_nonce());
-            }
-            task.updated_at = timestamp;
-            task.seq = next_seq;
+            record.nonce.is_none() && record.template.is_some_and(TaskTemplate::is_read_only);
+        if pending {
+            record.status = TaskStatus::Claimed;
+            record.claimed_at = Some(now());
         }
-        let record = task.clone();
-        if pending || needs_nonce {
-            self.persist(&next_data)?;
-            guard.data = next_data;
-            guard.seq = next_seq;
-            let _ = self.notify_tx.send(next_seq);
+        if needs_nonce {
+            record.nonce = Some(generate_nonce());
         }
-        Ok(Some(record))
+        if pending || needs_nonce {
+            record.updated_at = now();
+            record.seq = version.saturating_add(1);
+        }
+        let prepared = prepare(&record)?;
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let Some(index) = guard.data.tasks.iter().rposition(|task| {
+            task.task_id == record.task_id && task.seq == version && !task.status.is_terminal()
+        }) else {
+            return Err(TaskBusError::Conflict(
+                "task changed during claim; retry get_pending_task".into(),
+            ));
+        };
+        if pending || needs_nonce {
+            let mut next = guard.data.clone();
+            record.seq = guard.seq.saturating_add(1);
+            next.tasks[index] = record;
+            let seq = guard.seq.saturating_add(1);
+            drop(guard);
+            self.publish(next, seq, |_| {})?;
+        }
+        Ok(Some(prepared))
+    }
+
+    pub fn begin_acceptance(
+        &self,
+        id: &str,
+        attempt: u32,
+    ) -> Result<AcceptanceGuard<'_>, TaskBusError> {
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut data = guard.data.clone();
+        let task = data
+            .tasks
+            .iter_mut()
+            .find(|t| t.task_id == id)
+            .ok_or_else(|| TaskBusError::NotFound(id.into()))?;
+        if task.status.is_terminal()
+            || task.acceptance_attempts + 1 != attempt
+            || attempt > task.max_acceptance_retries
+            || task.acceptance_pending.is_some()
+        {
+            return Err(TaskBusError::Conflict(format!(
+                "acceptance attempt {attempt} unavailable or awaiting confirmation. Inspect the task and command effects. If the worker was interrupted, cancel the task and submit a new one after checking the results."
+            )));
+        }
+        task.acceptance_pending = Some(attempt);
+        task.updated_at = now();
+        let seq = guard.seq.saturating_add(1);
+        task.seq = seq;
+        drop(guard);
+        let hb_id = id.to_owned();
+        self.publish(data, seq, move |heartbeats| {
+            let heartbeat = heartbeats.entry(hb_id).or_default();
+            heartbeat.acceptance_in_flight = 1;
+            heartbeat.acceptance_started_unix = crate::runtime_state::unix_now();
+        })?;
+        Ok(AcceptanceGuard {
+            bus: self,
+            id: id.to_owned(),
+        })
     }
 
     pub fn report_task_done(
@@ -680,7 +1090,8 @@ impl TaskBus {
             acceptance_passed,
             symbol_summary,
         } = submission;
-        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let index = next_data
             .tasks
@@ -701,6 +1112,7 @@ impl TaskBus {
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
         task.status = target_status;
+        task.acceptance_pending = None;
         task.updated_at = timestamp.clone();
         task.completed_at = Some(timestamp.clone());
         task.seq = next_seq;
@@ -717,10 +1129,8 @@ impl TaskBus {
             reported_at: timestamp,
         });
         let record = task.clone();
-        self.persist(&next_data)?;
-        guard.data = next_data;
-        guard.seq = next_seq;
-        let _ = self.notify_tx.send(next_seq);
+        drop(guard);
+        self.publish(next_data, next_seq, |_| {})?;
         Ok(record)
     }
 
@@ -740,7 +1150,8 @@ impl TaskBus {
             risk_points,
             symbol_summary,
         } = input;
-        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let index = next_data
             .tasks
@@ -759,6 +1170,7 @@ impl TaskBus {
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
+        task.acceptance_pending = None;
         task.acceptance_attempts = task.acceptance_attempts.saturating_add(1);
         task.acceptance_history.push(AcceptanceAttempt {
             attempt: task.acceptance_attempts,
@@ -784,10 +1196,8 @@ impl TaskBus {
             reported_at: timestamp,
         });
         let record = task.clone();
-        self.persist(&next_data)?;
-        guard.data = next_data;
-        guard.seq = next_seq;
-        let _ = self.notify_tx.send(next_seq);
+        drop(guard);
+        self.publish(next_data, next_seq, |_| {})?;
         Ok(record)
     }
 
@@ -807,7 +1217,8 @@ impl TaskBus {
             risk_points,
             symbol_summary,
         } = input;
-        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
         let index = next_data
             .tasks
@@ -823,6 +1234,7 @@ impl TaskBus {
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
+        task.acceptance_pending = None;
         task.acceptance_attempts = task.acceptance_attempts.saturating_add(1);
         let attempt_num = task.acceptance_attempts;
         let exhausted = attempt_num >= task.max_acceptance_retries;
@@ -870,37 +1282,46 @@ impl TaskBus {
             task.status = TaskStatus::Running;
         }
         let record = task.clone();
-        self.persist(&next_data)?;
-        guard.data = next_data;
-        guard.seq = next_seq;
-        let _ = self.notify_tx.send(next_seq);
+        drop(guard);
+        self.publish(next_data, next_seq, |_| {})?;
         Ok((record, exhausted, attempt_num))
     }
 
     pub fn cancel_task(&self, task_id: &str) -> Result<TaskRecord, TaskBusError> {
-        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        self.cancel_with_transition(task_id)
+            .map(|(record, _)| record)
+    }
+
+    pub fn cancel_with_transition(
+        &self,
+        task_id: &str,
+    ) -> Result<(TaskRecord, bool), TaskBusError> {
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
-        let index = next_data
+        let Some(index) = next_data
             .tasks
             .iter()
             .rposition(|task| task.task_id == task_id)
-            .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        else {
+            drop(guard);
+            return self.archived(task_id).map(|record| (record, false));
+        };
         if next_data.tasks[index].status.is_terminal() {
-            return Ok(next_data.tasks[index].clone());
+            return Ok((next_data.tasks[index].clone(), false));
         }
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
         task.status = TaskStatus::Cancelled;
+        task.acceptance_pending = None;
         task.updated_at = timestamp.clone();
         task.completed_at = Some(timestamp);
         task.seq = next_seq;
         let record = task.clone();
-        self.persist(&next_data)?;
-        guard.data = next_data;
-        guard.seq = next_seq;
-        let _ = self.notify_tx.send(next_seq);
-        Ok(record)
+        drop(guard);
+        self.publish(next_data, next_seq, |_| {})?;
+        Ok((record, true))
     }
 
     pub fn finalize_task(
@@ -908,38 +1329,69 @@ impl TaskBus {
         task_id: &str,
         req: FinalizeTaskRequest,
     ) -> Result<TaskRecord, TaskBusError> {
+        self.finalize_with_transition(task_id, req)
+            .map(|(record, _)| record)
+    }
+
+    pub fn finalize_with_transition(
+        &self,
+        task_id: &str,
+        req: FinalizeTaskRequest,
+    ) -> Result<(TaskRecord, bool), TaskBusError> {
         if !req.status.is_terminal() {
             return Err(TaskBusError::InvalidInput(format!(
                 "finalize status must be terminal, got {:?}",
                 req.status
             )));
         }
-        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
-        let index = next_data
+        let Some(index) = next_data
             .tasks
             .iter()
             .rposition(|task| task.task_id == task_id)
-            .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        else {
+            drop(guard);
+            return self.archived(task_id).map(|record| (record, false));
+        };
         let current = next_data.tasks[index].status;
         // A browser confirmation card can be observed concurrently with an MCP report.
-        let approval_override =
-            req.approval_card && req.status == TaskStatus::NeedsHuman && current != req.status;
+        let approval_override = req.approval_card
+            && req.status == TaskStatus::NeedsHuman
+            && !matches!(
+                current,
+                TaskStatus::NeedsHuman | TaskStatus::Cancelled | TaskStatus::TimedOut
+            );
         if current.is_terminal() && !approval_override {
-            return Ok(next_data.tasks[index].clone());
+            return Ok((next_data.tasks[index].clone(), false));
         }
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
         task.status = req.status;
+        task.acceptance_pending = None;
         task.updated_at = timestamp.clone();
         task.completed_at = Some(timestamp.clone());
         task.seq = next_seq;
+        if req.actual_model.is_some() {
+            task.actual_model = req.actual_model;
+        }
+        if req.error_code.is_some() {
+            task.error_code = req.error_code;
+        }
+        if req.duration_ms.is_some() {
+            task.duration_ms = req.duration_ms;
+        }
+        if req.approval_tool.is_some() {
+            task.approval_tool = req.approval_tool;
+        }
         if req.summary.is_some()
             || !req.changed_files.is_empty()
             || req.verification.is_some()
             || !req.blockers.is_empty()
             || !req.questions.is_empty()
+            || !req.risk_points.is_empty()
         {
             let report_status = match req.status {
                 TaskStatus::Completed | TaskStatus::CompletedUnreported => ReportStatus::Completed,
@@ -959,37 +1411,95 @@ impl TaskBus {
                 reported_at: timestamp,
             });
         }
+        if crate::budgets::encode_json(&task.report, crate::budgets::TASK_INPUT_BYTES).is_err() {
+            return Err(TaskBusError::InvalidInput(
+                "final report exceeds 1 MiB after encoding; shorten the report".into(),
+            ));
+        }
         let record = task.clone();
-        self.persist(&next_data)?;
-        guard.data = next_data;
-        guard.seq = next_seq;
-        let _ = self.notify_tx.send(next_seq);
-        Ok(record)
+        drop(guard);
+        self.publish(next_data, next_seq, |_| {})?;
+        Ok((record, true))
+    }
+
+    /// Backfill execution telemetry onto an active or already-terminal task record
+    /// without altering its terminal status or existing non-empty fields.
+    pub fn record_telemetry(
+        &self,
+        task_id: &str,
+        actual_model: Option<String>,
+        error_code: Option<String>,
+        duration_ms: Option<u64>,
+        approval_tool: Option<String>,
+    ) -> Result<Option<TaskRecord>, TaskBusError> {
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut next_data = guard.data.clone();
+        let Some(index) = next_data
+            .tasks
+            .iter()
+            .rposition(|task| task.task_id == task_id)
+        else {
+            return Ok(None);
+        };
+        let task = &mut next_data.tasks[index];
+        let mut changed = false;
+        if task.actual_model.is_none() && actual_model.is_some() {
+            task.actual_model = actual_model;
+            changed = true;
+        }
+        if task.error_code.is_none() && error_code.is_some() {
+            task.error_code = error_code;
+            changed = true;
+        }
+        if task.duration_ms.is_none() && duration_ms.is_some() {
+            task.duration_ms = duration_ms;
+            changed = true;
+        }
+        if task.approval_tool.is_none() && approval_tool.is_some() {
+            task.approval_tool = approval_tool;
+            changed = true;
+        }
+        if !changed {
+            return Ok(Some(task.clone()));
+        }
+        let next_seq = guard.seq.saturating_add(1);
+        task.seq = next_seq;
+        let record = task.clone();
+        drop(guard);
+        self.publish(next_data, next_seq, |_| {})?;
+        Ok(Some(record))
     }
 
     pub fn get_task(&self, task_id: &str) -> Result<TaskSnapshot, TaskBusError> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
-        let task = guard
-            .data
-            .tasks
-            .iter()
-            .rev()
-            .find(|task| task.task_id == task_id)
-            .cloned()
-            .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        let seq = guard.seq;
+        if let Some(task) = guard.data.tasks.iter().rev().find(|t| t.task_id == task_id) {
+            return Ok(TaskSnapshot {
+                task: task.clone(),
+                mcp_heartbeat: guard.heartbeats.get(task_id).cloned().unwrap_or_default(),
+                seq,
+            });
+        }
+        drop(guard);
         Ok(TaskSnapshot {
-            task,
-            mcp_heartbeat: guard.heartbeat.clone(),
-            seq: guard.seq,
+            task: self.archived(task_id)?,
+            mcp_heartbeat: McpHeartbeat::default(),
+            seq,
         })
     }
 
     pub fn latest_task(&self) -> Option<TaskSnapshot> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
         let task = guard.data.tasks.last().cloned()?;
+        let mcp_heartbeat = guard
+            .heartbeats
+            .get(&task.task_id)
+            .cloned()
+            .unwrap_or_default();
         Some(TaskSnapshot {
             task,
-            mcp_heartbeat: guard.heartbeat.clone(),
+            mcp_heartbeat,
             seq: guard.seq,
         })
     }
@@ -1040,7 +1550,7 @@ impl TaskBus {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let snapshot = self.get_task(task_id)?;
-            if snapshot.task.status.is_terminal() || snapshot.seq > after_seq {
+            if snapshot.task.status.is_terminal() || snapshot.seq != after_seq {
                 return Ok(snapshot);
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1054,58 +1564,115 @@ impl TaskBus {
         }
     }
 
-    pub fn on_tool_start(&self, tool_name: &str) {
+    pub fn on_tool_start(&self, tool_name: &str) -> Option<String> {
+        self.start_tool(tool_name, None)
+    }
+
+    pub(crate) fn start_tool(&self, tool_name: &str, requested: Option<&str>) -> Option<String> {
+        let _writer = self.writer.lock().expect("task writer mutex poisoned");
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        guard.total_in_flight += 1;
+        let index = match requested {
+            Some(id) => {
+                let idx = guard.data.tasks.iter().rposition(|t| t.task_id == id)?;
+                if guard.data.tasks[idx].status.is_terminal() {
+                    return None;
+                }
+                idx
+            }
+            None => {
+                if active_tasks_require_explicit_id(&guard.data) {
+                    return None;
+                }
+                guard
+                    .data
+                    .tasks
+                    .iter()
+                    .rposition(|t| !t.status.is_terminal())?
+            }
+        };
+        let task = &guard.data.tasks[index];
+        let task_id = task.task_id.clone();
+        let promote = task.status == TaskStatus::Claimed
+            && !matches!(tool_name, "get_pending_task" | "report_task_done");
         let timestamp = now();
-        guard.heartbeat.in_flight_calls = guard.heartbeat.in_flight_calls.saturating_add(1);
-        guard.heartbeat.last_tool_name = Some(tool_name.to_owned());
-        guard.heartbeat.last_activity_at = Some(timestamp.clone());
-        let mut should_notify = false;
-        if let Some(index) = guard
-            .data
-            .tasks
-            .iter()
-            .rposition(|task| !task.status.is_terminal())
-        {
-            guard.heartbeat.total_calls_for_task =
-                guard.heartbeat.total_calls_for_task.saturating_add(1);
-            if guard.data.tasks[index].status == TaskStatus::Claimed
-                && tool_name != "get_pending_task"
-                && tool_name != "report_task_done"
-            {
-                let next_seq = guard.seq.saturating_add(1);
-                let active = &mut guard.data.tasks[index];
+        let heartbeat = guard.heartbeats.entry(task_id.clone()).or_default();
+        heartbeat.in_flight_calls += 1;
+        heartbeat.last_tool_name = Some(tool_name.to_owned());
+        heartbeat.last_activity_at = Some(timestamp.clone());
+        heartbeat.total_calls_for_task = heartbeat.total_calls_for_task.saturating_add(1);
+        if promote {
+            let next_seq = guard.seq.saturating_add(1);
+            let mut next = guard.data.clone();
+            drop(guard);
+            if let Some(active) = next.tasks.iter_mut().rev().find(|t| t.task_id == task_id) {
                 active.status = TaskStatus::Running;
                 active.updated_at = timestamp;
                 active.seq = next_seq;
-                guard.seq = next_seq;
-                // Avoid sync fsync under std::sync::Mutex on Tokio async worker threads.
-                should_notify = true;
+            }
+            if let Err(error) = self.publish(next, next_seq, |_| {}) {
+                eprintln!("could not persist running state: {error}");
             }
         }
-        if should_notify {
-            let _ = self.notify_tx.send(guard.seq);
-        }
+        Some(task_id)
     }
 
     pub fn on_tool_finish(&self, tool_name: &str, ok: bool, duration_ms: u64) {
+        self.finish_tool(self.active_task_id().as_deref(), tool_name, ok, duration_ms);
+    }
+
+    pub(crate) fn finish_tool(
+        &self,
+        task_id: Option<&str>,
+        tool_name: &str,
+        ok: bool,
+        duration_ms: u64,
+    ) {
+        self.finish_tool_io(task_id, tool_name, ok, duration_ms, 0, 0);
+    }
+
+    pub(crate) fn finish_tool_io(
+        &self,
+        task_id: Option<&str>,
+        tool_name: &str,
+        ok: bool,
+        duration_ms: u64,
+        request_bytes: u64,
+        response_bytes: u64,
+    ) {
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        guard.total_in_flight = guard.total_in_flight.saturating_sub(1);
+        let Some(id) = task_id else {
+            return;
+        };
+        let Some(heartbeat) = guard.heartbeats.get_mut(id) else {
+            return;
+        };
         let timestamp = now();
-        guard.heartbeat.in_flight_calls = guard.heartbeat.in_flight_calls.saturating_sub(1);
-        guard.heartbeat.last_tool_name = Some(tool_name.to_owned());
-        guard.heartbeat.last_activity_at = Some(timestamp.clone());
-        guard.heartbeat.recent_tools.push(ToolTrace {
+        heartbeat.in_flight_calls = heartbeat.in_flight_calls.saturating_sub(1);
+        heartbeat.completed_calls = heartbeat.completed_calls.saturating_add(1);
+        heartbeat.total_tool_duration_ms =
+            heartbeat.total_tool_duration_ms.saturating_add(duration_ms);
+        heartbeat.mcp_request_bytes = heartbeat.mcp_request_bytes.saturating_add(request_bytes);
+        heartbeat.mcp_response_bytes = heartbeat.mcp_response_bytes.saturating_add(response_bytes);
+        heartbeat.last_tool_name = Some(tool_name.to_owned());
+        heartbeat.last_activity_at = Some(timestamp.clone());
+        if ok && !matches!(tool_name, "get_pending_task" | "report_task_done") {
+            heartbeat
+                .first_successful_business_tool_at
+                .get_or_insert_with(|| timestamp.clone());
+        }
+        heartbeat.recent_tools.push(ToolTrace {
             tool: tool_name.to_owned(),
             ok,
             duration_ms,
             timestamp,
         });
-        let excess = guard
-            .heartbeat
+        let excess = heartbeat
             .recent_tools
             .len()
             .saturating_sub(MAX_RECENT_TOOLS);
-        guard.heartbeat.recent_tools.drain(..excess);
+        heartbeat.recent_tools.drain(..excess);
     }
 
     pub fn active_task_id(&self) -> Option<String> {
@@ -1119,12 +1686,61 @@ impl TaskBus {
             .map(|task| task.task_id.clone())
     }
 
+    pub fn active_task_ids(&self) -> Vec<String> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        guard
+            .data
+            .tasks
+            .iter()
+            .filter(|task| !task.status.is_terminal())
+            .map(|task| task.task_id.clone())
+            .collect()
+    }
+
+    pub fn active_task_count(&self) -> usize {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        guard
+            .data
+            .tasks
+            .iter()
+            .filter(|task| !task.status.is_terminal())
+            .count()
+    }
+
+    pub fn requires_explicit_task_id(&self) -> bool {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        active_tasks_require_explicit_id(&guard.data)
+    }
+
     pub fn in_flight_calls(&self) -> usize {
         self.state
             .lock()
             .expect("task bus mutex poisoned")
-            .heartbeat
-            .in_flight_calls
+            .total_in_flight
+    }
+
+    pub fn in_flight_calls_for_task(&self, task_id: &str) -> usize {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        guard
+            .heartbeats
+            .get(task_id)
+            .map_or(0, |hb| hb.in_flight_calls)
+    }
+}
+
+#[must_use]
+pub struct AcceptanceGuard<'a> {
+    bus: &'a TaskBus,
+    id: String,
+}
+impl Drop for AcceptanceGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.bus.state.lock().expect("task bus mutex poisoned");
+        if guard.data.tasks.iter().any(|t| t.task_id == self.id) {
+            let heartbeat = guard.heartbeats.entry(self.id.clone()).or_default();
+            heartbeat.acceptance_in_flight = 0;
+            heartbeat.acceptance_started_unix = 0;
+        }
     }
 }
 fn task_write_fence(allowed: &[String], forbidden: &[String]) -> Result<WriteFence, TaskBusError> {
@@ -1146,22 +1762,22 @@ fn storage_path(sandbox: &SandboxPath) -> Result<PathBuf, TaskBusError> {
 
 fn read_store(path: &Path) -> Result<Option<TaskStoreData>, TaskBusError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
-        }
+        Ok(meta) if meta.file_type().is_file() => Ok(Some(serde_json::from_slice(
+            &crate::budgets::read_file(path, crate::budgets::TASK_STORE_BYTES)?,
+        )?)),
         Ok(_) => Err(TaskBusError::UnsafeStorage(path.to_path_buf())),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
 }
 
-fn persist_store(sandbox: &SandboxPath, data: &TaskStoreData) -> Result<(), TaskBusError> {
+fn persist_store(sandbox: &SandboxPath, bytes: &[u8]) -> Result<(), TaskBusError> {
     let path = storage_path(sandbox)?;
     let parent = path.parent().expect("tasks path has a parent");
     fs::create_dir_all(parent)?;
     let path = storage_path(sandbox)?;
     let mut temporary = NamedTempFile::new_in(path.parent().expect("tasks parent"))?;
-    temporary.write_all(&serde_json::to_vec_pretty(data)?)?;
+    temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
     if storage_path(sandbox)? != path {
         return Err(TaskBusError::UnsafeStorage(path));
@@ -1210,6 +1826,7 @@ mod tests {
             max_acceptance_retries: None,
             template: None,
             context_files: vec!["src/main.rs".into()],
+            auto_context: false,
             allowed_write_globs: vec![],
             forbidden_paths: vec![],
             managed: None,
@@ -1219,8 +1836,77 @@ mod tests {
             base_head: Some("abc1234".into()),
             batch_id: None,
             batch_index: None,
+            allow_concurrent: false,
+            require_task_id: false,
+            depth: 0,
+            wait_for_global_slot: false,
             force,
         }
+    }
+
+    #[test]
+    fn restart_keeps_running_sequence_and_pending_acceptance_and_can_read_archived_tasks() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..24 {
+            let mut req = sample_req("archive", false);
+            req.managed = Some(Default::default());
+            let id = bus.submit_task(req).unwrap().task_id;
+            bus.cancel_task(&id).unwrap();
+            ids.push(id);
+        }
+        assert!(bus.archive_path(&ids[0]).unwrap().is_file());
+        let mut req = sample_req("active", false);
+        req.acceptance_commands.push("echo running".into());
+        let id = bus.submit_task(req).unwrap().task_id;
+        bus.claim_pending_task(Some(&id)).unwrap();
+        bus.on_tool_start("code_search");
+        let seq = bus.get_task(&id).unwrap().seq;
+        assert_eq!(
+            bus.get_task(&ids[23])
+                .unwrap()
+                .mcp_heartbeat
+                .total_calls_for_task,
+            0
+        );
+        bus.on_tool_finish("code_search", true, 1);
+        drop(bus);
+        let bus = TaskBus::load(temp.path()).unwrap();
+        assert_eq!(
+            bus.get_task(&ids[0]).unwrap().task.status,
+            TaskStatus::Cancelled
+        );
+        assert!(!bus.cancel_with_transition(&ids[0]).unwrap().1);
+        let current = bus.get_task(&id).unwrap();
+        assert_eq!(current.task.status, TaskStatus::Running);
+        assert_eq!(current.seq, seq);
+        drop(bus.begin_acceptance(&id, 1).unwrap());
+        drop(bus);
+        let bus = TaskBus::load(temp.path()).unwrap();
+        assert_eq!(bus.get_task(&id).unwrap().task.acceptance_pending, Some(1));
+        assert!(bus.begin_acceptance(&id, 1).is_err());
+    }
+
+    #[test]
+    fn oversized_persist_keeps_previous_valid_store() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        bus.submit_task(sample_req("first", false)).unwrap();
+        let before = fs::read(temp.path().join(TASKS_PATH)).unwrap();
+        let mut request = sample_req("second", true);
+        request.constraints = vec!["x".repeat(crate::budgets::TASK_STORE_BYTES + 1)];
+        assert!(bus.submit_task(request).is_err());
+        assert_eq!(fs::read(temp.path().join(TASKS_PATH)).unwrap(), before);
+        assert_eq!(
+            TaskBus::load(temp.path())
+                .unwrap()
+                .latest_task()
+                .unwrap()
+                .task
+                .prompt,
+            "first"
+        );
     }
 
     #[test]
@@ -1254,6 +1940,75 @@ mod tests {
         let mut build = sample_req("Build", true);
         build.template = Some(TaskTemplate::Build);
         assert!(reloaded.submit_task(build).unwrap().nonce.is_none());
+    }
+
+    #[test]
+    fn readonly_templates_block_mutation_until_terminal() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        for template in [TaskTemplate::Recon, TaskTemplate::Review] {
+            let mut request = sample_req("Read-only task", false);
+            request.template = Some(template);
+            let task = bus.submit_task(request).unwrap();
+            assert_eq!(
+                bus.check_mutation(None),
+                Err(
+                    "read-only delegated tasks cannot mutate the workspace or run mutating commands"
+                )
+            );
+            bus.claim_pending_task(Some(&task.task_id)).unwrap();
+            assert!(bus.check_mutation(None).is_err());
+            bus.finalize_task(
+                &task.task_id,
+                FinalizeTaskRequest {
+                    status: TaskStatus::Completed,
+                    summary: None,
+                    changed_files: vec![],
+                    verification: None,
+                    blockers: vec![],
+                    questions: vec![],
+                    risk_points: vec![],
+                    abort_inflight: false,
+                    approval_card: false,
+                    actual_model: None,
+                    error_code: None,
+                    duration_ms: None,
+                    approval_tool: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(bus.check_mutation(None), Ok(()));
+        }
+        assert_eq!(bus.check_mutation(None), Ok(()));
+    }
+
+    #[test]
+    fn readonly_templates_reject_write_fence_configuration() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        for template in [TaskTemplate::Recon, TaskTemplate::Review] {
+            let mut allowed = sample_req("Read-only task", false);
+            allowed.template = Some(template);
+            allowed.allowed_write_globs.push("src/**".into());
+            assert!(matches!(
+                bus.submit_task(allowed),
+                Err(TaskBusError::InvalidInput(_))
+            ));
+
+            let mut forbidden = sample_req("Read-only task", false);
+            forbidden.template = Some(template);
+            forbidden.forbidden_paths.push("secrets/**".into());
+            assert!(matches!(
+                bus.submit_task(forbidden),
+                Err(TaskBusError::InvalidInput(_))
+            ));
+        }
+        let mut invalid_acceptance = sample_req("Read-only task", false);
+        invalid_acceptance.template = Some(TaskTemplate::Recon);
+        invalid_acceptance
+            .acceptance_commands
+            .push("cargo test".into());
+        assert!(bus.submit_task(invalid_acceptance).is_err());
     }
 
     #[test]
@@ -1326,7 +2081,9 @@ mod tests {
         .unwrap();
 
         let snap = waiter.await.unwrap().unwrap();
-        assert!(started.elapsed() < Duration::from_millis(200));
+        // The waiter must be woken by the report rather than by its 5s poll deadline. Keep the
+        // bound well below that deadline but leave room for loaded CI runners.
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(snap.task.status, TaskStatus::Completed);
         assert_eq!(snap.task.report.unwrap().summary, "All done");
     }
@@ -1377,6 +2134,39 @@ mod tests {
         let snap = bus.get_task(&task.task_id).unwrap();
         assert_eq!(snap.mcp_heartbeat.recent_tools.len(), 1);
         assert_eq!(snap.mcp_heartbeat.recent_tools[0].tool, "code_search");
+        assert_eq!(snap.mcp_heartbeat.total_tool_duration_ms, 42);
+        bus.on_tool_start("safe_patch");
+        bus.on_tool_finish("safe_patch", false, 8);
+        let snap = bus.get_task(&task.task_id).unwrap();
+        assert_eq!(snap.mcp_heartbeat.completed_calls, 2);
+        assert_eq!(snap.mcp_heartbeat.total_tool_duration_ms, 50);
+    }
+
+    #[test]
+    fn heartbeat_records_first_successful_business_tool_not_lifecycle_or_failure() {
+        let root = tempdir().unwrap();
+        let bus = TaskBus::load(root.path()).unwrap();
+        let task = bus.submit_task(sample_req("Analyze", false)).unwrap();
+        bus.claim_pending_task(None).unwrap();
+        for (tool, ok) in [
+            ("get_pending_task", true),
+            ("code_search", false),
+            ("report_task_done", true),
+        ] {
+            bus.start_tool(tool, Some(&task.task_id));
+            bus.finish_tool(Some(&task.task_id), tool, ok, 1);
+        }
+        let read_heartbeat = || bus.get_task(&task.task_id).unwrap().mcp_heartbeat;
+        assert!(read_heartbeat().first_successful_business_tool_at.is_none());
+        bus.start_tool("batch_read", Some(&task.task_id));
+        bus.finish_tool(Some(&task.task_id), "batch_read", true, 1);
+        let first = read_heartbeat().first_successful_business_tool_at;
+        assert!(first.is_some());
+        bus.start_tool("code_search", Some(&task.task_id));
+        bus.finish_tool(Some(&task.task_id), "code_search", true, 1);
+        let heartbeat = read_heartbeat();
+        assert_eq!(heartbeat.first_successful_business_tool_at, first);
+        assert_eq!(heartbeat.completed_calls, 5);
     }
 
     #[test]
@@ -1464,5 +2254,394 @@ mod tests {
         let mut abs = sample_req("abs cwd", true);
         abs.acceptance_cwd = Some(outside.display().to_string());
         assert!(unrestricted_bus.submit_task(abs).is_ok());
+    }
+
+    #[test]
+    fn result_delimiters_avoid_html_angle_brackets() {
+        let (open, close) = result_delimiters("9ca1047b3875d62e");
+        assert_eq!(open, "[[[GL_RESULT_9ca1047b3875d62e]]]");
+        assert_eq!(close, "[[[END_GL_RESULT_9ca1047b3875d62e]]]");
+        assert!(!open.contains('<') && !open.contains('>'));
+        assert!(!close.contains('<') && !close.contains('>'));
+    }
+
+    #[test]
+    fn concurrent_submission_limits_and_single_task_conflict_rules() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+
+        let mut bad = sample_req("bad", true);
+        bad.allow_concurrent = true;
+        assert!(matches!(
+            bus.submit_task(bad),
+            Err(TaskBusError::InvalidInput(_))
+        ));
+
+        let mut ids = Vec::new();
+        for i in 0..MAX_CONCURRENT_TASKS {
+            let mut req = sample_req(&format!("task {i}"), false);
+            req.allow_concurrent = true;
+            ids.push(bus.submit_task(req).unwrap().task_id);
+        }
+        assert_eq!(bus.active_task_count(), MAX_CONCURRENT_TASKS);
+        assert_eq!(bus.active_task_ids(), ids);
+
+        let mut overflow = sample_req("overflow", false);
+        overflow.allow_concurrent = true;
+        assert!(matches!(
+            bus.submit_task(overflow),
+            Err(TaskBusError::Conflict(_))
+        ));
+
+        // Default single-task submission still conflicts while active tasks exist.
+        assert!(matches!(
+            bus.submit_task(sample_req("single", false)),
+            Err(TaskBusError::Conflict(_))
+        ));
+
+        // Force single-task submission cancels all active tasks.
+        let forced = bus.submit_task(sample_req("forced", true)).unwrap();
+        assert_eq!(bus.active_task_ids(), vec![forced.task_id]);
+        for id in ids {
+            assert_eq!(
+                bus.get_task(&id).unwrap().task.status,
+                TaskStatus::Cancelled
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_tasks_are_isolated_across_lifecycle_and_fail_closed_without_task_id() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let sandbox = SandboxPath::new(temp.path()).unwrap();
+
+        let mut req_a = sample_req("Task A", false);
+        req_a.allow_concurrent = true;
+        req_a.allowed_write_globs = vec!["src/a.rs".into()];
+        req_a.acceptance_commands = vec!["echo a".into()];
+        let task_a = bus
+            .submit_task_at(
+                req_a,
+                &sandbox,
+                Some("t_aaaa".into()),
+                Some("gemlatch/t_aaaa".into()),
+            )
+            .unwrap();
+
+        let mut req_b = sample_req("Task B", false);
+        req_b.allow_concurrent = true;
+        req_b.template = Some(TaskTemplate::Recon);
+        let task_b = bus
+            .submit_task_at(req_b, &sandbox, Some("t_bbbb".into()), None)
+            .unwrap();
+
+        assert!(bus.requires_explicit_task_id());
+        // Omitting task_id fails closed while multiple tasks are active.
+        assert!(matches!(
+            bus.claim_pending_task(None),
+            Err(TaskBusError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            bus.active_write_fence(),
+            Err(TaskBusError::InvalidInput(_))
+        ));
+        assert_eq!(
+            bus.check_mutation(None),
+            Err("task_id is required while concurrent tasks are active")
+        );
+        assert_eq!(bus.start_tool("code_search", None), None);
+        bus.finish_tool(None, "code_search", true, 1);
+        assert_eq!(bus.in_flight_calls(), 0);
+
+        // Explicit task_id operations remain strictly isolated.
+        assert_eq!(
+            bus.claim_pending_task(Some(&task_a.task_id))
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Claimed
+        );
+        assert_eq!(
+            bus.claim_pending_task(Some(&task_b.task_id))
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Claimed
+        );
+
+        assert!(bus.write_fence_for_task(&task_a.task_id).is_ok());
+        assert!(matches!(
+            bus.write_fence_for_task("t_missing"),
+            Err(TaskBusError::NotFound(_))
+        ));
+
+        assert_eq!(
+            bus.check_mutation_for_task(Some(&task_a.task_id), Some("gemlatch/t_aaaa")),
+            Ok(())
+        );
+        assert!(
+            bus.check_mutation_for_task(Some(&task_a.task_id), Some("gemlatch/other"))
+                .is_err()
+        );
+        assert!(
+            bus.check_mutation_for_task(Some(&task_b.task_id), None)
+                .is_err()
+        );
+
+        // Tool start/finish and acceptance guard are isolated per task_id.
+        assert_eq!(
+            bus.start_tool("safe_patch", Some(&task_a.task_id)),
+            Some(task_a.task_id.clone())
+        );
+        assert_eq!(bus.in_flight_calls_for_task(&task_a.task_id), 1);
+        assert_eq!(bus.in_flight_calls_for_task(&task_b.task_id), 0);
+        assert_eq!(
+            bus.get_task(&task_a.task_id).unwrap().task.status,
+            TaskStatus::Running
+        );
+        assert_eq!(
+            bus.get_task(&task_b.task_id).unwrap().task.status,
+            TaskStatus::Claimed
+        );
+
+        let guard_a = bus.begin_acceptance(&task_a.task_id, 1).unwrap();
+        assert_eq!(
+            bus.get_task(&task_a.task_id)
+                .unwrap()
+                .mcp_heartbeat
+                .acceptance_in_flight,
+            1
+        );
+        assert_eq!(
+            bus.get_task(&task_b.task_id)
+                .unwrap()
+                .mcp_heartbeat
+                .acceptance_in_flight,
+            0
+        );
+        drop(guard_a);
+        assert_eq!(
+            bus.get_task(&task_a.task_id)
+                .unwrap()
+                .mcp_heartbeat
+                .acceptance_in_flight,
+            0
+        );
+
+        bus.finish_tool(Some(&task_a.task_id), "safe_patch", true, 12);
+        assert_eq!(bus.in_flight_calls_for_task(&task_a.task_id), 0);
+        assert_eq!(
+            bus.get_task(&task_a.task_id)
+                .unwrap()
+                .mcp_heartbeat
+                .completed_calls,
+            1
+        );
+        assert_eq!(
+            bus.get_task(&task_b.task_id)
+                .unwrap()
+                .mcp_heartbeat
+                .completed_calls,
+            0
+        );
+
+        // Non-last task finalization + approval_override works even when another task is last.
+        let (done_a, changed_a) = bus
+            .finalize_with_transition(
+                &task_a.task_id,
+                serde_json::from_str(r#"{"status":"completed"}"#).unwrap(),
+            )
+            .unwrap();
+        assert!(changed_a);
+        assert_eq!(done_a.status, TaskStatus::Completed);
+        let (override_a, changed_override) = bus
+            .finalize_with_transition(
+                &task_a.task_id,
+                serde_json::from_str(r#"{"status":"needs_human","approval_card":true}"#).unwrap(),
+            )
+            .unwrap();
+        assert!(changed_override);
+        assert_eq!(override_a.status, TaskStatus::NeedsHuman);
+
+        // Cancel remaining task B.
+        let (cancelled_b, changed_b) = bus.cancel_with_transition(&task_b.task_id).unwrap();
+        assert!(changed_b);
+        assert_eq!(cancelled_b.status, TaskStatus::Cancelled);
+        assert_eq!(bus.active_task_count(), 0);
+    }
+
+    #[test]
+    fn require_task_id_flag_enforces_explicit_id_even_for_single_task() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let mut req = sample_req("Explicit ID only", false);
+        req.require_task_id = true;
+        let task = bus.submit_task(req).unwrap();
+
+        assert!(bus.requires_explicit_task_id());
+        assert!(matches!(
+            bus.claim_pending_task(None),
+            Err(TaskBusError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            bus.active_write_fence(),
+            Err(TaskBusError::InvalidInput(_))
+        ));
+        assert_eq!(
+            bus.check_mutation(None),
+            Err("task_id is required while concurrent tasks are active")
+        );
+        assert_eq!(bus.start_tool("code_search", None), None);
+        bus.finish_tool(None, "code_search", true, 1);
+
+        assert!(
+            bus.claim_pending_task(Some(&task.task_id))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            bus.start_tool("code_search", Some(&task.task_id)),
+            Some(task.task_id.clone())
+        );
+        bus.finish_tool(Some(&task.task_id), "code_search", true, 5);
+        assert_eq!(bus.in_flight_calls(), 0);
+    }
+
+    #[test]
+    fn check_web_lead_main_mutation_allows_idle_and_isolated_only() {
+        let temp = tempdir().unwrap();
+        let sandbox = SandboxPath::new(temp.path()).unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+
+        assert_eq!(bus.check_web_lead_main_mutation(), Ok(()));
+        assert_eq!(bus.check_mutation_for_lead_main(), Ok(()));
+
+        let mut isolated_req = sample_req("Isolated task", false);
+        isolated_req.allow_concurrent = true;
+        isolated_req.depth = 2;
+        let isolated = bus
+            .submit_task_at(
+                isolated_req,
+                &sandbox,
+                Some("t_iso".into()),
+                Some("gemlatch/t_iso".into()),
+            )
+            .unwrap();
+        assert_eq!(isolated.depth, 2);
+        assert_eq!(bus.check_web_lead_main_mutation(), Ok(()));
+        assert_eq!(bus.check_mutation_for_lead_main(), Ok(()));
+
+        let mut non_iso_req = sample_req("Non-isolated task", false);
+        non_iso_req.allow_concurrent = true;
+        let non_iso = bus
+            .submit_task_at(non_iso_req, &sandbox, Some("t_main".into()), None)
+            .unwrap();
+        assert_eq!(non_iso.depth, 0);
+        assert_eq!(
+            bus.check_web_lead_main_mutation(),
+            Err(vec!["t_main".to_owned()])
+        );
+        assert_eq!(
+            bus.check_mutation_for_lead_main(),
+            Err(vec!["t_main".to_owned()])
+        );
+
+        let (done, changed) = bus.cancel_with_transition(&non_iso.task_id).unwrap();
+        assert!(changed);
+        assert!(done.status.is_terminal());
+        assert_eq!(bus.check_web_lead_main_mutation(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn subscribe_wakes_on_terminal_transition() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let task = bus.submit_task(sample_req("Watch me", false)).unwrap();
+        let mut rx = bus.subscribe();
+        let initial = *rx.borrow_and_update();
+
+        let (cancelled, changed) = bus.cancel_with_transition(&task.task_id).unwrap();
+        assert!(changed);
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("subscribe should wake promptly")
+            .expect("sender should stay alive");
+        assert!(*rx.borrow() > initial);
+    }
+
+    #[test]
+    fn task_record_depth_defaults_to_zero() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let task = bus.submit_task(sample_req("Depth default", false)).unwrap();
+        let mut value = serde_json::to_value(&task).unwrap();
+        value.as_object_mut().unwrap().remove("depth");
+        let parsed: TaskRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.depth, 0);
+    }
+
+    #[test]
+    fn task_record_persists_telemetry_and_keeps_legacy_defaults() {
+        let temp = tempdir().unwrap();
+        let bus = TaskBus::load(temp.path()).unwrap();
+        let task = bus
+            .submit_task(sample_req("Telemetry task", false))
+            .unwrap();
+        bus.claim_pending_task(Some(&task.task_id)).unwrap();
+        let finalized = bus
+            .finalize_task(
+                &task.task_id,
+                FinalizeTaskRequest {
+                    status: TaskStatus::NeedsHuman,
+                    summary: Some("Gemini Web approval card (tool: report task done).".into()),
+                    changed_files: vec![],
+                    verification: None,
+                    blockers: vec![],
+                    questions: vec![],
+                    risk_points: vec![],
+                    abort_inflight: false,
+                    approval_card: true,
+                    actual_model: Some("Neon".into()),
+                    error_code: Some("approval_card".into()),
+                    duration_ms: Some(12345),
+                    approval_tool: Some("report task done".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(finalized.actual_model.as_deref(), Some("Neon"));
+        assert_eq!(finalized.error_code.as_deref(), Some("approval_card"));
+        assert_eq!(finalized.duration_ms, Some(12345));
+        assert_eq!(finalized.approval_tool.as_deref(), Some("report task done"));
+
+        let backfilled = bus
+            .record_telemetry(
+                &task.task_id,
+                Some("Hydrogen".into()),
+                Some("ignored".into()),
+                Some(999),
+                Some("other".into()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(backfilled.actual_model.as_deref(), Some("Neon"));
+        assert_eq!(backfilled.error_code.as_deref(), Some("approval_card"));
+        assert_eq!(backfilled.duration_ms, Some(12345));
+        assert_eq!(
+            backfilled.approval_tool.as_deref(),
+            Some("report task done")
+        );
+
+        let mut legacy = serde_json::to_value(&backfilled).unwrap();
+        for key in ["actual_model", "error_code", "duration_ms", "approval_tool"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let parsed: TaskRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.actual_model, None);
+        assert_eq!(parsed.error_code, None);
+        assert_eq!(parsed.duration_ms, None);
+        assert_eq!(parsed.approval_tool, None);
     }
 }

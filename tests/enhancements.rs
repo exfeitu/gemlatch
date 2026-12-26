@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use gemlatch::state::WorkspaceLedger;
 use gemlatch::tools::*;
@@ -40,7 +39,7 @@ impl Workspace {
     }
 }
 fn git(root: &Path, args: &[&str]) -> String {
-    let result = Command::new("git")
+    let result = gemlatch::process::background_git()
         .args(args)
         .current_dir(root)
         .output()
@@ -397,6 +396,69 @@ fn configured_limits_apply_to_batch_and_search_in_both_directions() {
 }
 
 #[tokio::test]
+async fn git_diff_intersects_file_and_directory_scope_and_diagnoses_incomplete_rust() {
+    let (workspace, tools) = Workspace::new(None);
+    workspace.git(&["init", "-q"]);
+    fs::create_dir(workspace.root.join("src")).unwrap();
+    for file in ["a", "b"] {
+        fs::write(
+            workspace.root.join(format!("src/{file}.rs")),
+            format!("pub fn {file}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    workspace.git(&["add", "."]);
+    workspace.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    fs::write(
+        workspace.root.join("src/a.rs"),
+        "pub fn a() {}\npub fn third() {\n",
+    )
+    .unwrap();
+    fs::write(workspace.root.join("src/b.rs"), "pub fn renamed() {}\n").unwrap();
+    for (subpath, paths) in [("src", Some(vec!["src/a.rs".into()])), ("src/a.rs", None)] {
+        let output = tools
+            .git_diff(
+                GitDiffArgs {
+                    subpath: Some(subpath.into()),
+                    paths,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            output.contains("+pub fn third() {") && !output.contains("renamed"),
+            "{output}"
+        );
+        assert!(
+            output.contains("symbol summary unavailable") && !output.contains("! -"),
+            "{output}"
+        );
+    }
+    let empty = tools
+        .git_diff(
+            GitDiffArgs {
+                subpath: Some("src/a.rs".into()),
+                paths: Some(vec!["src/b.rs".into()]),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(empty.contains("no tracked changes"), "{empty}");
+}
+
+#[tokio::test]
 async fn git_diff_single_file_staged_base_deleted_paths_and_truncation() {
     let (workspace, tools) = Workspace::new(None);
     workspace.git(&["init", "-q"]);
@@ -555,7 +617,7 @@ async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
     let (_workspace, tools) = Workspace::new(None);
     assert!(!tools.allow_shell_exec());
     let safe = tool_definitions(false);
-    assert_eq!(safe.len(), 8);
+    assert_eq!(safe.len(), 9);
     assert!(safe.iter().all(|tool| tool.name != "shell_exec"));
     let output = tools
         .shell_exec(
@@ -569,7 +631,7 @@ async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
         )
         .await;
     assert!(output.contains("disabled"), "{output}");
-    assert_eq!(tool_definitions(true).len(), 9);
+    assert_eq!(tool_definitions(true).len(), 10);
     assert!(
         tool_definitions(true)
             .iter()

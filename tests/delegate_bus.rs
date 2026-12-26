@@ -26,6 +26,15 @@ struct TestServer {
 
 impl TestServer {
     fn spawn(enable_delegate: bool, enable_shell: bool) -> Self {
+        Self::spawn_features(enable_delegate, enable_shell, false, false)
+    }
+
+    fn spawn_features(
+        enable_delegate: bool,
+        enable_shell: bool,
+        enable_image: bool,
+        enable_cache: bool,
+    ) -> Self {
         let dir = tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
@@ -52,6 +61,17 @@ impl TestServer {
         }
         if enable_shell {
             cmd.arg("--enable-shell-exec");
+        }
+        if enable_image {
+            cmd.arg("--enable-read-image");
+        }
+        if enable_cache {
+            cmd.env("GEMLATCH_VERIFICATION_CACHE", "1")
+                .env(
+                    "GEMLATCH_VERIFICATION_CACHE_DIR",
+                    dir.path().join("verify-cache"),
+                )
+                .env("CARGO_NET_OFFLINE", "true");
         }
         let mut child = cmd
             .stdout(Stdio::null())
@@ -165,17 +185,187 @@ fn decode_chunked(mut input: &str) -> String {
     out
 }
 #[test]
+fn health_names_match_loopback_mcp_tools_for_all_startup_capabilities() {
+    let base = [
+        "workspace_snapshot",
+        "code_outline",
+        "code_search",
+        "code_context",
+        "batch_read",
+        "safe_patch",
+        "git_diff",
+        "scoped_exec",
+        "rollback_last",
+    ];
+    let delegation = [
+        "get_pending_task",
+        "report_task_done",
+        "batch_submit",
+        "batch_status",
+        "batch_wait",
+        "batch_cancel",
+        "batch_list",
+        "workspace_switch",
+        "batch_concurrency_advice",
+    ];
+    for mask in 0..8 {
+        let (delegate, shell, image) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+        let srv = TestServer::spawn_features(delegate, shell, image, false);
+        let (_, health_body) = http_request(srv.port, "GET", "/health", &[], None).unwrap();
+        let health: Value = serde_json::from_str(&health_body).unwrap();
+        let tool_result = srv.rpc("tools/list", None);
+        let rpc_tools = tool_result["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        let advertised = health["tool_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool.as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut expected = base.into_iter().collect::<std::collections::BTreeSet<_>>();
+        if delegate {
+            expected.extend(delegation);
+        }
+        if shell {
+            expected.insert("shell_exec");
+        }
+        if image {
+            expected.insert("read_image");
+        }
+        assert_eq!(health["status"], "ok", "mask={mask}");
+        assert_eq!(health["delegate"], delegate);
+        assert_eq!(health["shell_exec"], shell);
+        assert_eq!(health["read_image"], image);
+        assert_eq!(health["tools"], expected.len());
+        assert_eq!(rpc_tools, expected);
+        assert_eq!(advertised, expected);
+    }
+}
+
+#[test]
+fn ignored_cargo_inputs_are_rechecked_through_patch_and_report() {
+    let srv = TestServer::spawn_features(true, false, false, true);
+    let root = srv._dir.path().join("root");
+    let source = root.join("src");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"verification-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"verification-fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(root.join(".gitignore"), "/src/generated.rs\n/target/\n").unwrap();
+    fs::write(source.join("lib.rs"), "include!(\"generated.rs\");\n").unwrap();
+    fs::write(root.join("note.txt"), "before\n").unwrap();
+    let generated = source.join("generated.rs");
+    fs::write(&generated, "pub fn good() {}\n").unwrap();
+    let git = |args: &[&str]| {
+        let result = gemlatch::process::background_git()
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+
+    let patch = |old: &str, new: &str, verify: bool| {
+        let mut args = json!({"edits":[{"path":"note.txt","old_str":old,"new_str":new}]});
+        if verify {
+            args["verify"] = "cargo_check".into();
+        }
+        let reply = srv.rpc(
+            "tools/call",
+            Some(json!({"name":"safe_patch","arguments":args})),
+        );
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = patch("before", "after", true);
+    assert!(first.contains("status: Pass"), "{first}");
+    patch("after", "before", false);
+    fs::write(&generated, "compile_error!(\"ignored input changed\");\n").unwrap();
+    let bad = patch("before", "after", true);
+    assert!(
+        bad.contains("status: Fail") && bad.contains("ignored input changed"),
+        "{bad}"
+    );
+    assert!(!bad.contains("cache_hit\":true"), "{bad}");
+
+    let acceptance = || {
+        let payload = json!({"prompt":"Run actual verification", "acceptance_commands":["preset:cargo_check"]});
+        let (status, body) = http_request(
+            srv.port,
+            "POST",
+            "/local/tasks",
+            &[("Content-Type", "application/json")],
+            Some(&payload.to_string()),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let id = body["task_id"].as_str().unwrap();
+        srv.rpc(
+            "tools/call",
+            Some(json!({"name":"get_pending_task","arguments":{"task_id":id}})),
+        );
+        srv.rpc("tools/call", Some(json!({"name":"report_task_done","arguments":{"task_id":id,"status":"completed","summary":"verify"}})))
+    };
+    fs::write(&generated, "pub fn good() {}\n").unwrap();
+    let first_report = acceptance();
+    assert_ne!(first_report["result"]["isError"], true, "{first_report}");
+    fs::write(
+        &generated,
+        "compile_error!(\"ignored acceptance changed\");\n",
+    )
+    .unwrap();
+    let second_report = acceptance();
+    assert_eq!(second_report["result"]["isError"], true, "{second_report}");
+    assert!(
+        second_report["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ACCEPTANCE GATE FAILED"),
+        "{second_report}"
+    );
+}
+
+#[test]
 fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let safe = TestServer::spawn(false, false);
     let (_, health_body) = http_request(safe.port, "GET", "/health", &[], None).unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["tools"], 8);
+    assert_eq!(health["tools"], 9);
     assert_eq!(health["delegate"], false);
     let tools = safe.rpc("tools/list", None)["result"]["tools"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     let denied = safe.rpc(
         "tools/call",
         Some(json!({"name": "get_pending_task", "arguments": {}})),
@@ -185,18 +375,18 @@ fn delegate_flag_controls_tool_count_and_rejects_when_disabled() {
     let full_delegate = TestServer::spawn(true, true);
     let (_, health_body) = http_request(full_delegate.port, "GET", "/health", &[], None).unwrap();
     let health: Value = serde_json::from_str(&health_body).unwrap();
-    assert_eq!(health["tools"], 11);
+    assert_eq!(health["tools"], 19);
     assert_eq!(health["delegate"], true);
     let tools = full_delegate.rpc("tools/list", None)["result"]["tools"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 19);
     let get_tool = tools
         .iter()
         .find(|t| t["name"] == "get_pending_task")
         .unwrap();
-    assert_eq!(get_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(get_tool["annotations"]["readOnlyHint"], false);
     assert_eq!(get_tool["annotations"]["destructiveHint"], false);
     let report_tool = tools
         .iter()
@@ -424,7 +614,7 @@ fn local_tasks_are_rejected_when_delegate_disabled_and_finalize_prevents_overwri
 }
 
 #[test]
-fn allowlist_enable_delegate_true_exposes_ten_tools() {
+fn allowlist_enable_delegate_true_exposes_delegate_and_orchestration_tools() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("root");
     fs::create_dir(&root).unwrap();
@@ -439,7 +629,7 @@ fn allowlist_enable_delegate_true_exposes_ten_tools() {
         enable_delegate: tools.enable_delegate(),
         allow_read_image: false,
     });
-    assert_eq!(defs.len(), 10);
+    assert_eq!(defs.len(), 18);
 }
 
 #[test]
@@ -543,7 +733,7 @@ fn templates_inject_standardized_instructions_into_get_pending_task() {
                 &json!({
                     "prompt": format!("Run {tpl}"),
                     "template": tpl,
-                    "acceptance_commands": ["preset:git_readonly"],
+                    "acceptance_commands": if matches!(tpl,"recon"|"review"){vec![]}else{vec!["preset:git_readonly"]},
                     "force": true
                 })
                 .to_string(),
@@ -576,8 +766,8 @@ fn templates_inject_standardized_instructions_into_get_pending_task() {
             let nonce = payload["nonce"].as_str().unwrap();
             assert_eq!(nonce.len(), 16);
             for delimiter in [
-                format!("<<<GL_RESULT_{nonce}>>>"),
-                format!("<<<END_GL_RESULT_{nonce}>>>"),
+                format!("[[[GL_RESULT_{nonce}]]]"),
+                format!("[[[END_GL_RESULT_{nonce}]]]"),
             ] {
                 assert!(reminder.contains(&delimiter), "{payload}");
                 assert!(
@@ -680,12 +870,81 @@ fn acceptance_gate_rejects_bad_cwd_and_skips_for_failed_or_needs_input() {
 }
 
 #[test]
+fn concurrent_completions_and_old_cancellations_do_not_repeat_or_interrupt_acceptance() {
+    let srv = TestServer::spawn(true, false);
+    let post = |path: &str, payload: Value| {
+        let (status, body) = http_request(
+            srv.port,
+            "POST",
+            path,
+            &[("Content-Type", "application/json")],
+            Some(&payload.to_string()),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let old = post("/local/tasks", json!({"prompt":"old"}));
+    let old_id = old["task_id"].as_str().unwrap();
+    let cancel_path = format!("/local/tasks/{old_id}/cancel");
+    post(&cancel_path, json!({}));
+    let command = if cfg!(windows) {
+        "Add-Content count.txt once; Start-Sleep -Milliseconds 500"
+    } else {
+        "echo once >> count.txt; sleep 0.5"
+    };
+    let task = post(
+        "/local/tasks",
+        json!({"prompt":"new", "acceptance_commands":[command]}),
+    );
+    let id = task["task_id"].as_str().unwrap();
+    let count = srv._dir.path().join("root/count.txt");
+    let barrier = std::sync::Barrier::new(2);
+    let complete = || {
+        barrier.wait();
+        srv.rpc(
+            "tools/call",
+            Some(json!({"name":"report_task_done", "arguments":{
+            "task_id":id, "status":"completed", "summary":"done"}})),
+        )
+    };
+    std::thread::scope(|scope| {
+        let calls = [scope.spawn(complete), scope.spawn(complete)];
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !count.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(count.exists());
+        let cancelled = post(&cancel_path, json!({"abort_inflight":true}));
+        assert_eq!(cancelled["aborted_inflight"], 0);
+        let finalized = post(
+            &format!("/local/tasks/{old_id}/finalize"),
+            json!({"status":"cancelled", "abort_inflight":true}),
+        );
+        assert_eq!(finalized["aborted_inflight"], 0);
+        for call in calls {
+            let reply = call.join().unwrap();
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+        }
+    });
+    assert_eq!(fs::read_to_string(count).unwrap().trim(), "once");
+    let (_, body) =
+        http_request(srv.port, "GET", &format!("/local/tasks/{id}"), &[], None).unwrap();
+    let snap: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(snap["task"]["status"], "completed");
+    assert_eq!(
+        snap["task"]["acceptance_history"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
 fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
     let srv = TestServer::spawn(true, false);
     let root = srv._dir.path().join("root");
     let sub = root.join("sub");
     fs::create_dir_all(&sub).unwrap();
-    let git_ok = Command::new("git")
+    let git_ok = gemlatch::process::background_git()
         .arg("init")
         .current_dir(&root)
         .status()
@@ -749,6 +1008,12 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
     assert_eq!(snap["task"]["acceptance_attempts"], 1);
 
     fs::write(sub.join("ok.txt"), "fixed").unwrap();
+    let replay = srv.rpc(
+        "tools/call",
+        Some(json!({"name":"report_task_done", "arguments":{
+        "task_id":tid,"status":"completed","summary":"retry after lost response"}})),
+    );
+    assert_eq!(replay["result"]["content"], first_try["result"]["content"]);
     let second_try = srv.rpc(
         "tools/call",
         Some(json!({
@@ -757,6 +1022,7 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
                 "task_id": tid,
                 "status": "completed",
                 "summary": "Fixed and passing",
+                "acceptance_attempt": 2,
                 "risk_points": ["none"]
             }
         })),
@@ -808,7 +1074,7 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
         "tools/call",
         Some(json!({
             "name": "report_task_done",
-            "arguments": {"task_id": tid2, "status": "completed", "summary": "try 2"}
+            "arguments": {"task_id": tid2, "status": "completed", "summary": "try 2", "acceptance_attempt": 2}
         })),
     );
     assert_eq!(r2["result"]["isError"], true);

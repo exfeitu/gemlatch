@@ -6,94 +6,51 @@
 [![Latest Release](https://img.shields.io/github/v/release/exfeitu/gemlatch?sort=semver)](https://github.com/exfeitu/gemlatch/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-Let Claude Code, Cursor, or Antigravity delegate heavy repo work to Gemini Web while spending `0` host tokens waiting — or use Gemini Web directly as your local Coding Agent via official MCP Developer Mode.
+**Save 80%–90% of main-agent quota · `0` tokens while waiting · Up to `8` parallel Gemini Web workers.**
+
+Turn Gemini Web into your local coding agent — or an async subagent for **Claude Code**, **Cursor**, **Codex**, and **Antigravity**. Official MCP, single Rust binary, zero browser plugins, sandboxed patch & rollback.
+
+Windows users can also launch the [tray menu](scripts/tray/README.md). This fork integrates [upstream v0.8.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.1) with scoped writable roots and dedicated ngrok profiles.
 
 <p align="center">
-  <img src="docs/images/demo-2-subagent-split.gif" alt="GemLatch subagent delegation demo" width="820">
+  <img src="docs/images/quota-comparison.png" alt="Save 80%-90% main-agent quota on multi-file tasks with GemLatch" width="820">
 </p>
 <p align="center">
-  <img src="docs/images/quota-comparison.png" alt="GemLatch quota comparison and dual-mode architecture" width="820">
+  <img src="docs/images/demo-2-subagent-split.gif" alt="GemLatch subagent delegation live demo" width="820">
 </p>
 
-## Prerequisites
+## Quick Start (3 Steps)
 
-GemLatch relies on Google's official Custom MCP Apps / Gemini Apps Developer Mode ([gemini.google.com/devmode](https://gemini.google.com/devmode)). Per Google's requirements, **all four** are mandatory or the Developer Mode entry stays hidden:
+1. **Download & expose a public HTTPS endpoint**  
+   Grab the prebuilt archive from [GitHub Releases](https://github.com/exfeitu/gemlatch/releases/latest), extract, and run (Windows users can double-click `start.bat`):
+   ```bash
+   ./gemlatch --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key
+   # In another terminal (recommended: ngrok free static domain; or cloudflared):
+   ngrok http 127.0.0.1:3006
+   ```
+   Combine your HTTPS domain with the auto-generated key in `./secret.key` (`.runtime/secret.key` on Windows scripts): `https://<your-domain>/mcp/<key>`.
 
-1. **Gemini / Google Account UI language set to English** (`English` / `United States`).
-2. **Account and network in the US region, age 18+.**
-3. **Personal Google account only** (Google Workspace business/education accounts are not supported).
-4. **Gemini Apps Activity / History enabled.**
+2. **Connect Gemini Web Developer Mode**  
+   Set your personal Google account language to **English (United States)**, enable **Gemini Apps Activity / History**, open [gemini.google.com/devmode](https://gemini.google.com/devmode), paste `https://<your-domain>/mcp/<key>`, choose `Streamable HTTP`, and save.
 
-Google also requires a **public HTTPS Streamable HTTP** endpoint (MCP `2025-03-26`–`2025-11-25`) — direct `localhost` URLs and legacy SSE are not accepted, so pair GemLatch with an HTTPS tunnel (`ngrok` recommended, or `cloudflared`). Optional `delegate` mode additionally requires Chrome launched with `--remote-debugging-port=9222` and a separate `--user-data-dir` (required since Chrome 136).
+3. **Start coding — or let your host agent delegate**  
+   - **Local Coding Agent**: open a new Gemini Web chat, mention `@<Your App Name>` once (not needed on follow-up turns), and ask it to inspect or edit your repo. Writes trigger Gemini's native **Allow / Deny** card.
+   - **Subagent Delegation (optional)**: restart with `--enable-delegate`, launch Chrome with `--remote-debugging-port=9222 --user-data-dir=<dir>`, and run `gemlatch install-rule --agent claude --mention <AppName>` (also supports `antigravity` / `cursor` / `codex`), then start a new chat in your host agent.
 
-## Installation
-
-Download the archive for your platform from [GitHub Releases](https://github.com/exfeitu/gemlatch/releases/latest), extract it, and run:
-
-```bash
-# Linux / macOS — auto-creates ./secret.key (0600) on first run; Windows users can double-click start.bat
-./gemlatch --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key
-```
-
-For Windows PowerShell scripts (`start.ps1` / `stop.ps1` / `rotate-key.ps1`), building from source (`Rust 1.96+`), and tunnel setup, see [docs/setup.md](docs/setup.md).
-
-The Windows archive also includes an optional [tray menu](scripts/tray/README.md). It monitors the local gateway, its ngrok tunnel and Desktop Commander Remote. Check the workspace and port before starting services. The tray defaults to port `13006`.
-
-## Quick Start
-
-1. **Expose the gateway over HTTPS**: start `gemlatch` (port `3006`) and run `ngrok http 127.0.0.1:3006` (or `cloudflared tunnel --url http://127.0.0.1:3006`), then combine your domain with the auto-generated 43-char key in `./secret.key` (or `.runtime/secret.key` when using Windows `start.bat` / `scripts/start.ps1`): `https://<your-domain>/mcp/<key>`.
-2. **Open Developer Mode in Gemini Web**: switch your Google account language to English (US), open [gemini.google.com](https://gemini.google.com), and click `</> Developer Mode` in the sidebar under **Preferences**.
-3. **Register the Custom MCP App**: paste your full `https://.../mcp/<key>` URL, select `Streamable HTTP`, and save — confirm **8 tools** appear by default (`9` with `--enable-shell-exec`, `10` with `--enable-delegate`, up to `12` with `--enable-read-image`).
-4. **Run your first local Coding Agent task**: open a new Gemini Web chat, mention `@<Your App Name>` once (not needed on follow-up turns in the same chat), and ask Gemini to inspect your repo with `workspace_snapshot` or `code_outline`. Mutating tools trigger Gemini's native **Allow / Deny** card.
-5. **Run your first subagent task (optional)**: start with `--enable-delegate`, launch Chrome with `--remote-debugging-port=9222 --user-data-dir=<dir>` (signed in to Gemini), and run `gemlatch delegate --task-file task.md --mention <AppName> --new-chat --format json`.
-6. **Wire up your host agent for automatic delegation**: run `gemlatch install-rule --agent antigravity --mention <AppName>` (also supports `claude` / `cursor` — writes the rule file with resolved absolute paths and app name), then **start a new chat** in your host agent so it loads the rule automatically. On Windows, double-click `start-delegate.bat` to start Mode 2 and auto-launch debug Chrome (the first time you switch from 8 to 10 tools, refresh/save the app once in Developer Mode).
-
-> [!IMPORTANT]
-> - **You must mention `@<Your App Name>` to invoke MCP tools**: in Gemini Web, include `@<Your App Name>` (the exact Custom MCP App name you registered in Developer Mode) in the **first message of every new chat** to activate GemLatch tools; follow-up turns in the same chat do not need `@`. In `delegate` / `install-rule`, pass the same name without `@` via `--mention <AppName>`.
-> - **Host-agent auto-delegation requires installing the rule + opening a new chat**: after running Step 6 (`gemlatch install-rule`), open a new conversation in Antigravity, Claude Code, or Cursor for automatic delegation to take effect.
-
-> **Troubleshooting**: For Mode 1 (Local Coding Agent), run `gemlatch doctor --skip-cdp` to check the local gateway (on Windows, run `.\scripts\verify-public.ps1 -FullSmoke` to verify the public HTTPS tunnel); for Mode 2 (`--enable-delegate`), run `gemlatch doctor` for an end-to-end check.
-
-## Two Modes
-
-### Local Coding Agent (Default Safe Mode)
-
-Chat with Gemini Web about your local repo over official Streamable HTTP MCP with zero browser automation. The default mode exposes **8 sandboxed tools** under `--root`, including file creation with `safe_patch` (`create: true`), allowlisted commands with `scoped_exec`, and atomic snapshot restoration with `rollback_last`. Use `gemlatch workspace set <dir>` to switch projects without a restart. See [docs/reference.md](docs/reference.md).
-
-- **Protocol-safe secret redaction** runs by default in v0.6.0 and is configured under `[redaction]` in `allowlist.toml`. Read tools refuse to open sensitive files such as `.env*`, `id_rsa*`, `*.pem`, and `*.key` by default. `safe_patch` rejects writes that introduce `[REDACTED` placeholders.
-- **Write fences** in `safe_patch` enforce `allowed_write_globs` and `forbidden_paths`. For **optimistic concurrency**, pass the 16 hex digits from a `batch_read` `sha256:<16hex>` header as `expected_sha256` to reject stale edits before the batch writes.
-- **External read-only roots** configured with `--read-root <alias=DIR>` now cover `workspace_snapshot`, `code_outline`, `code_search`, and `batch_read`. Clients that render MCP `ImageContent` can also use `--enable-read-image` to opt in to `read_image` for these roots.
-- **Declaration ranges** in `code_outline` show 1-based `Lstart-Lend` lines for Rust and TS/TSX using pure Rust parsers with zero C dependencies. `git_diff` adds a budgeted **`[SYMBOL SUMMARY]`** that flags public API changes.
-- **Deterministic preflight** with `workspace_snapshot(include_preflight=true)` checks Git state, project manifests and lockfiles, and CI workflow triggers without invoking a shell.
-
-### Subagent Delegation (`--enable-delegate`)
-
-This mode adds `get_pending_task`, `report_task_done`, and loopback Chrome CDP for single-command delegation from Claude Code, Cursor, or Antigravity. `gemlatch delegate --attach <FILE>` sends local images, PDFs, or documents directly to Gemini Web. Tool calls use official MCP, and the host receives a JSON report of up to 3 KiB while spending `0` tokens waiting. The signed-in browser handles credentials. Sign-in blocks, CAPTCHA, and Allow/Deny timeouts return `needs_human` (exit code `4`). Run `gemlatch doctor` to check the gateway, delegation, Chrome CDP, and Gemini Web readiness. See [docs/delegate-guide.md](docs/delegate-guide.md).
-
-- **Worktree isolation** in v0.6.0 uses `--isolate` to create a clean `git worktree` outside the repository from `HEAD` or `--base-ref`. Use `--export-patch-only` to export a patch or `--share-cargo-target` to reuse the original Cargo build directory. When the task commits changes, the report includes `isolation_branch`, `commit_sha`, and a `git cherry-pick` command. Failed-task patches are saved under `.runtime/<port>/reports/`.
-- **Detached execution** with `--detach` returns a task ID and worker PID. `gemlatch wait <task_id>` reads the report over loopback with `0` host tokens spent waiting. The gateway recovers orphaned leases after a crash.
-- **Per-task write fences** from `--allow-write` and `--forbid-write` further constrain `safe_patch` alongside the gateway's write fences.
-- **Global model cooldowns** persist across workspaces. A rate-limited dispatch returns `rate_limited` (exit code `15`) with `retry_after_sec`.
+> [!NOTE]
+> Personal Google account + **English (US)** UI + public HTTPS tunnel are required (region/eligibility still depend on Google). Upgrading from `v0.7.x`? Refresh your Custom App tools once in Developer Mode. Run `gemlatch doctor` (or `--skip-cdp` for local-only mode) to verify everything in one command.
 
 ## Documentation
 
-| Document | Description |
-|---|---|
-| [docs/setup.md](docs/setup.md) | Prebuilt archives, source builds, Windows scripts, ngrok/cloudflared, Gemini Web connection, testing, and troubleshooting |
-| [docs/reference.md](docs/reference.md) | Dual-mode architecture, 8 default and 4 opt-in tools, `allowlist.toml` and `extra_read_roots`, secret redaction, write fences, compare-and-swap (CAS), symbol summaries, and preflight |
-| [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP setup, `--ui-mode` and `--web-model` gates, acceptance, cross-review, batch queues, `--isolate`, `--detach` and `wait`, exit codes including `15`, and `selectors.toml` |
-| [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | Internal developer reference: Chrome CDP contract and DOM selector baseline |
-| [examples/README.md](examples/README.md) | Multi-language `allowlist` variants, host-agent rules, and dispatch script templates |
-| [CHANGELOG.md](CHANGELOG.md) | Release history and version-by-version changes |
+All advanced features — **Swarm Mode** (up to 8 concurrent workers & DAG batches), **Web Lead Mode** (`v0.8.0` dual-lead coexistence), **precise code context** (`path#symbol` / `path:start-end`), **3-role tool & permission matrices**, security redaction, and recovery limits — live in `docs/`:
 
-## Ecosystem
-
-| Project | Role |
+| Document | Contents |
 |---|---|
-| GemLatch | Single-binary MCP gateway for local coding and multimodal Gemini Web delegation. |
-| OrchRuntime | SQLite-backed DAG scheduling for concurrent Codex and GemLatch tasks. [DicSeek/orch-runtime](https://github.com/DicSeek/orch-runtime) |
-| tracejit | Deterministic repository preflight, encrypted traces, and release compliance gates. [DicSeek/tracejit](https://github.com/DicSeek/tracejit) |
-| mergetx | Rust declaration-level three-way merges, Cargo validation, and atomic Git ref updates. [DicSeek/mergetx](https://github.com/DicSeek/mergetx) |
+| [docs/setup.md](docs/setup.md) | Full prerequisites, Windows scripts, ngrok/cloudflared, source builds, Codex MCP config, and troubleshooting |
+| [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP setup, `--concurrent` & DAG Swarm Mode, Web Lead Mode (`@MY-Lead`), `--attach`, exit codes, and Allow/Deny FAQ |
+| [docs/reference.md](docs/reference.md) | Architecture, complete tool & 3-role permission matrix, `allowlist.toml`, secret redaction, CAS, recovery & resource limits, and ecosystem |
+| [examples/README.md](examples/README.md) | Multi-language `allowlist` presets, host-agent rules, and dispatch script templates |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes and upgrade details (latest: [v0.8.2](https://github.com/exfeitu/gemlatch/releases/tag/v0.8.2)) |
 
 ## License
 

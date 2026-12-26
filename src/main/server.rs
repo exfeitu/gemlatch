@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -8,6 +9,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gemlatch::exec::AllowlistExecutor;
+use gemlatch::local_request::RequestRole;
 use gemlatch::runtime_state::RuntimeState;
 use gemlatch::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use gemlatch::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
@@ -36,33 +38,25 @@ pub(super) fn task_bus_status(error: &TaskBusError) -> StatusCode {
     }
 }
 
-pub(super) fn resolve_git_head(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .current_dir(strip_verbatim_prefix(root))
-        .args(["rev-parse", "--short", "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let head = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if head.is_empty() { None } else { Some(head) }
-}
-
 #[derive(serde::Deserialize)]
 struct SwitchWorkspaceRequest {
     root: String,
 }
 
 pub(super) struct WorkspaceManager {
+    pub(super) workspace_lock: std::sync::Mutex<
+        std::collections::HashMap<PathBuf, gemlatch::runtime_state::WorkspaceLock>,
+    >,
     pub(super) current: Arc<std::sync::RwLock<Arc<AgentTools>>>,
+    pub(super) task_tools: gemlatch::tools::TaskToolsRegistry,
     pub(super) switch_lock: tokio::sync::Mutex<()>,
     pub(super) allowlist_path: PathBuf,
     pub(super) key_file_path: PathBuf,
+    pub(super) lead_key_file_path: PathBuf,
     pub(super) allow_shell_exec: bool,
     pub(super) enable_delegate: bool,
+    pub(super) enable_web_lead: bool,
+    pub(super) max_global_workers: usize,
     pub(super) allow_read_image: bool,
     pub(super) unrestricted_fs: bool,
     pub(super) protected_paths: Vec<PathBuf>,
@@ -70,10 +64,46 @@ pub(super) struct WorkspaceManager {
     pub(super) allow_broad_read_root: bool,
     pub(super) no_redact: bool,
     pub(super) runtime: Option<Arc<RuntimeState>>,
-    pub(super) redaction_key: Option<String>,
+    pub(super) redaction_keys: Vec<String>,
 }
 
 impl WorkspaceManager {
+    pub(super) fn claim_workspace(&self, root: &Path) -> std::io::Result<()> {
+        let root = std::fs::canonicalize(root)?;
+        let mut locks = self
+            .workspace_lock
+            .lock()
+            .map_err(|_| std::io::Error::other("workspace lock poisoned"))?;
+        if let std::collections::hash_map::Entry::Vacant(entry) = locks.entry(root) {
+            let lock = gemlatch::runtime_state::WorkspaceLock::acquire(entry.key())?;
+            entry.insert(lock);
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_workspace_locks(&self) -> std::io::Result<()> {
+        let mut keep = std::collections::HashSet::new();
+        keep.insert(self.current_tools().root().to_path_buf());
+        if let Some(runtime) = &self.runtime {
+            for lease in runtime.all_leases()? {
+                if let Ok(orig) = std::fs::canonicalize(&lease.original_root) {
+                    keep.insert(orig);
+                }
+                if lease.active_root.is_dir()
+                    && let Ok(active) = std::fs::canonicalize(&lease.active_root)
+                {
+                    keep.insert(active);
+                }
+            }
+        }
+        let mut locks = self
+            .workspace_lock
+            .lock()
+            .map_err(|_| std::io::Error::other("workspace lock poisoned"))?;
+        locks.retain(|root, _| keep.contains(root));
+        Ok(())
+    }
+
     pub(super) fn current_tools(&self) -> Arc<AgentTools> {
         self.current
             .read()
@@ -88,6 +118,7 @@ impl WorkspaceManager {
     }
 
     pub(super) fn build_tools(&self, root: &Path) -> super::AppResult<AgentTools> {
+        let redaction_refs: Vec<&str> = self.redaction_keys.iter().map(String::as_str).collect();
         let tools = AgentTools::new_with_read_options(
             root,
             &self.allowlist_path,
@@ -98,7 +129,7 @@ impl WorkspaceManager {
         )?
         .with_shell_exec(self.allow_shell_exec)
         .with_read_image(self.allow_read_image)
-        .with_redaction(self.no_redact, self.redaction_key.as_deref())?;
+        .with_redaction_secrets(self.no_redact, &redaction_refs)?;
         if self.runtime.is_some()
             && let Some(bus) = self.current_tools().task_bus()
         {
@@ -113,7 +144,8 @@ impl WorkspaceManager {
         new_root: &Path,
     ) -> Result<Value, (StatusCode, Json<Value>)> {
         let _switch_guard = self.switch_lock.lock().await;
-        if let Some(lease) = self.managed_lease()? {
+        let leases = self.all_managed_leases()?;
+        if let Some(lease) = leases.first() {
             return Err(super::managed::workspace_conflict(format!(
                 "workspace is leased to task {}",
                 lease.task_id
@@ -121,12 +153,16 @@ impl WorkspaceManager {
         }
         let current = self.current_tools();
         if let Some(bus) = current.task_bus() {
-            if let Some(active_id) = bus.active_task_id() {
+            if bus.active_task_count() > 0 {
+                let active_id = bus.active_task_id();
                 return Err((
                     StatusCode::CONFLICT,
                     Json(json!({
                         "error": "workspace_busy",
-                        "message": format!("cannot switch workspace while task {active_id} is active"),
+                        "message": format!(
+                            "cannot switch workspace while task {} is active",
+                            active_id.as_deref().unwrap_or("unknown")
+                        ),
                         "active_task_id": active_id,
                     })),
                 ));
@@ -141,6 +177,11 @@ impl WorkspaceManager {
                     })),
                 ));
             }
+        }
+        if !self.task_tools.read().expect("task_tools lock").is_empty() {
+            return Err(super::managed::workspace_conflict(
+                "cannot switch workspace while concurrent tasks are registered",
+            ));
         }
         let Ok(_mutation_guard) = current.mutation_lock().try_lock() else {
             return Err((
@@ -186,10 +227,56 @@ impl WorkspaceManager {
                     })),
                 ));
             }
+            if self.lead_key_file_path.exists()
+                && let Err(error) =
+                    AllowlistExecutor::ensure_outside_root(new_root, &self.lead_key_file_path)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "lead_key_file_inside_root",
+                        "message": format!("lead.key cannot reside inside --root in sandbox mode: {error}"),
+                    })),
+                ));
+            }
+        }
+        let canonical_new_root = std::fs::canonicalize(new_root).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_root",
+                    "message": format!("cannot resolve root {}: {error}", new_root.display()),
+                })),
+            )
+        })?;
+        for protected in &self.protected_paths {
+            let resolved_protected = std::fs::canonicalize(protected).unwrap_or_else(|_| {
+                protected
+                    .parent()
+                    .and_then(|parent| std::fs::canonicalize(parent).ok())
+                    .and_then(|parent| protected.file_name().map(|name| parent.join(name)))
+                    .unwrap_or_else(|| protected.clone())
+            });
+            if canonical_new_root.starts_with(&resolved_protected)
+                || resolved_protected.starts_with(&canonical_new_root)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "protected_path",
+                        "message": "root overlaps a protected gateway path",
+                    })),
+                ));
+            }
         }
 
+        self.claim_workspace(new_root)
+            .map_err(|error| super::managed::workspace_conflict(error.to_string()))?;
         let previous_root = strip_verbatim_prefix(current.root()).display().to_string();
         let next_tools = self.build_tools(new_root).map_err(|error| {
+            // A failed switch must not reserve the candidate workspace. Keep
+            // the current root protected while releasing the temporary claim.
+            let _ = self.sync_workspace_locks();
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "workspace_init_failed", "message": error.to_string() })),
@@ -199,6 +286,7 @@ impl WorkspaceManager {
             .display()
             .to_string();
         self.replace_tools(next_tools);
+        let _ = self.sync_workspace_locks();
         let fs_mode = if self.unrestricted_fs {
             "unrestricted"
         } else {
@@ -218,22 +306,34 @@ impl WorkspaceManager {
 pub(super) struct LocalAppState {
     pub(super) server: McpServer,
     pub(super) manager: Arc<WorkspaceManager>,
+    pub(super) port: u16,
+    pub(super) batch_scheduler_launches: Arc<Mutex<HashSet<String>>>,
 }
 
 pub(super) fn app(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
     key: SecretKey,
+    lead_key: Option<SecretKey>,
     port: u16,
     shutdown: CancellationToken,
 ) -> Router {
-    app_with_max_mcp_body(server, manager, key, port, shutdown, MAX_MCP_BODY_BYTES)
+    app_with_max_mcp_body(
+        server,
+        manager,
+        key,
+        lead_key,
+        port,
+        shutdown,
+        MAX_MCP_BODY_BYTES,
+    )
 }
 
 pub(super) fn app_with_max_mcp_body(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
     key: SecretKey,
+    lead_key: Option<SecretKey>,
     port: u16,
     shutdown: CancellationToken,
     max_body_bytes: usize,
@@ -241,37 +341,73 @@ pub(super) fn app_with_max_mcp_body(
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
     let allow_read_image = server.allow_read_image();
-    let tool_count = tool_definitions_with_options(server.tool_options()).len();
-    let config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .with_cancellation_token(shutdown)
-        .disable_allowed_hosts()
-        .with_allowed_origins([
-            "https://gemini.google.com:443".to_owned(),
-            format!("http://127.0.0.1:{port}"),
-            format!("http://localhost:{port}"),
-        ])
-        .enforce_origin_validation();
+    let tool_names: Vec<_> = tool_definitions_with_options(server.tool_options())
+        .into_iter()
+        .map(|tool| tool.name.into_owned())
+        .collect();
+    let tool_count = tool_names.len();
+    let make_config = || {
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_cancellation_token(shutdown.clone())
+            .disable_allowed_hosts()
+            .with_allowed_origins([
+                "https://gemini.google.com:443".to_owned(),
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+            ])
+            .enforce_origin_validation()
+    };
     let guard = server.execution_guard();
     let local_state = LocalAppState {
         server: server.clone(),
         manager,
+        port,
+        batch_scheduler_launches: Arc::new(Mutex::new(HashSet::new())),
     };
+    let server_for_lead = server.clone();
+    let server_for_service = server.clone();
     let service = StreamableHttpService::new(
-        move || Ok(server.clone()),
+        move || Ok(server_for_service.clone()),
         Arc::new(LocalSessionManager::default()),
-        config,
+        make_config(),
     );
-    let mcp = Router::new()
-        .route_service("/mcp/{secret_key}", service)
-        .route_layer(middleware::from_fn_with_state(
-            McpAuthState {
-                key: Arc::new(key),
-                max_body_bytes,
-            },
-            authenticate_mcp,
-        ));
+    let server_for_bearer = server.clone();
+    let bearer_service = StreamableHttpService::new(
+        move || Ok(server_for_bearer.clone()),
+        Arc::new(LocalSessionManager::default()),
+        make_config(),
+    );
+    let mut mcp = Router::new()
+        .route_service("/mcp", bearer_service)
+        .route_service("/mcp/{secret_key}", service);
+    let lead_key = lead_key.map(Arc::new);
+    if lead_key.is_some() {
+        let lead_server = server_for_lead.with_endpoint_role(RequestRole::WebLead);
+        let lead_server_for_bearer = lead_server.clone();
+        let lead_bearer_service = StreamableHttpService::new(
+            move || Ok(lead_server_for_bearer.clone()),
+            Arc::new(LocalSessionManager::default()),
+            make_config(),
+        );
+        let lead_service = StreamableHttpService::new(
+            move || Ok(lead_server.clone()),
+            Arc::new(LocalSessionManager::default()),
+            make_config(),
+        );
+        mcp = mcp
+            .route_service("/mcp/lead", lead_bearer_service)
+            .route_service("/mcp/lead/{lead_key}", lead_service);
+    }
+    let mcp = mcp.route_layer(middleware::from_fn_with_state(
+        McpAuthState {
+            key: Arc::new(key),
+            lead_key,
+            max_body_bytes,
+        },
+        authenticate_mcp,
+    ));
     let local = Router::new()
         .route(
             "/health",
@@ -285,22 +421,64 @@ pub(super) fn app_with_max_mcp_body(
                 } else {
                     "sandbox"
                 };
+                let all_leases = state.manager.all_managed_leases();
+                let lease_error = all_leases.as_ref().err().map(|(_, body)| body.0.clone());
+                let leases_vec = all_leases.unwrap_or_default();
+                let active_leases: Vec<Value> = leases_vec
+                    .iter()
+                    .map(|lease| {
+                        json!({
+                            "task_id": lease.task_id,
+                            "branch": lease.isolation.as_ref().map(|iso| iso.branch.as_str()),
+                            "expires_at": lease.expires_at.to_rfc3339(),
+                        })
+                    })
+                    .collect();
+                let isolation_lease = leases_vec.into_iter().next().and_then(|lease| {
+                    lease.isolation.map(|isolation| {
+                        json!({
+                            "task_id": lease.task_id,
+                            "branch": isolation.branch,
+                            "expires_at": lease.expires_at.to_rfc3339(),
+                        })
+                    })
+                });
+                let legacy_lease_active = state
+                    .manager
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| r.legacy_lease().ok().flatten().is_some());
+                let recovery_diagnostics = state
+                    .manager
+                    .runtime
+                    .as_ref()
+                    .map_or_else(Vec::new, |r| r.all_recovery_diagnostics().unwrap_or_default());
                 Json(json!({
                     "status": "ok",
                     "version": env!("CARGO_PKG_VERSION"),
                     "tools": tool_count,
+                    "tool_names": tool_names,
                     "shell_exec": allow_shell_exec,
                     "delegate": enable_delegate,
+                    "web_lead": state.manager.enable_web_lead,
+                    "max_global_workers": state.manager.max_global_workers,
                     "read_image": allow_read_image,
                     "redaction": tools.redactor().is_enabled(),
-                    "isolation_lease": state.manager.managed_lease().ok().flatten().and_then(|lease| {
-                        lease.isolation.map(|isolation| json!({"task_id": lease.task_id, "branch": isolation.branch, "expires_at": lease.expires_at.to_rfc3339()}))
+                    "snapshot_recovery": tools.recovery_status(),
+                    "managed_recovery": state.manager.runtime.as_ref().map(|runtime| match runtime.recovery_diagnostic() {
+                        Ok(value) => json!(value), Err(error) => json!({"status": "blocked", "reason": error.to_string()})
                     }),
+                    "recovery_diagnostics": recovery_diagnostics,
+                    "lease_error": lease_error,
+                    "isolation_lease": isolation_lease,
+                    "active_leases": active_leases,
+                    "legacy_lease_active": legacy_lease_active,
                     "extra_read_roots_count": tools.read_roots().len(),
                     "root": root_display,
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
                     "active_task_id": bus.as_ref().and_then(|b| b.active_task_id()),
+                    "active_task_ids": bus.as_ref().map_or_else(Vec::new, |b| b.active_task_ids()),
                     "in_flight_calls": bus.as_ref().map_or(0, |b| b.in_flight_calls()),
                 }))
             }),
@@ -338,7 +516,7 @@ pub(super) fn app_with_max_mcp_body(
                     "read_roots": read_roots,
                     "protected_paths": protected_paths,
                     "redaction": tools.redaction_config(),
-                    "redaction_key_file": state.manager.redaction_key.as_ref().map(|_| &state.manager.key_file_path),
+                    "redaction_key_file": (!state.manager.redaction_keys.is_empty()).then_some(&state.manager.key_file_path),
                 }))
             })
             .post(
@@ -369,6 +547,7 @@ pub(super) fn app_with_max_mcp_body(
                 };
                 Ok(Json(json!({
                     "active_task_id": bus.active_task_id(),
+                    "active_task_ids": bus.active_task_ids(),
                     "in_flight_calls": bus.in_flight_calls(),
                     "latest": bus.latest_task().map(|snapshot| bus.public_snapshot(snapshot)),
                     "ledger_summary": srv.ledger_summary(),
@@ -411,13 +590,19 @@ pub(super) fn app_with_max_mcp_body(
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
                 let req = body.map(|Json(v)| v).unwrap_or_default();
-                let aborted = if req.abort_inflight { srv.execution_guard().cancel_all() } else { 0 };
-                match bus.cancel_task(&id) {
-                    Ok(record) => Ok(Json(json!({
-                        "task_id": record.task_id,
-                        "status": record.status,
-                        "aborted_inflight": aborted,
-                    }))),
+                let abort=req.abort_inflight;
+                match bus.cancel_with_transition(&id) {
+                    Ok((record,changed)) => {
+                        if record.status.is_terminal() && !record.managed {
+                            state.manager.task_tools.write().expect("task_tools lock").remove(&id);
+                        }
+                        Ok(Json(json!({
+                            "task_id": record.task_id,
+                            "status": record.status,
+                            "seq":record.seq,
+                            "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
+                        })))
+                    }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             }),
@@ -429,13 +614,19 @@ pub(super) fn app_with_max_mcp_body(
                 let Some(bus) = srv.task_bus() else {
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
-                let aborted = if req.abort_inflight { srv.execution_guard().cancel_all() } else { 0 };
-                match bus.finalize_task(&id, req) {
-                    Ok(record) => Ok(Json(json!({
-                        "task_id": record.task_id,
-                        "status": record.status,
-                        "aborted_inflight": aborted,
-                    }))),
+                let abort=req.abort_inflight;
+                match bus.finalize_with_transition(&id, req) {
+                    Ok((record,changed)) => {
+                        if record.status.is_terminal() && !record.managed {
+                            state.manager.task_tools.write().expect("task_tools lock").remove(&id);
+                        }
+                        Ok(Json(json!({
+                            "task_id": record.task_id,
+                            "status": record.status,
+                            "seq":record.seq,
+                            "aborted_inflight": if abort && changed {srv.execution_guard().cancel_task(&id)} else {0},
+                        })))
+                    }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             }),

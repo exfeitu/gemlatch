@@ -20,17 +20,33 @@ impl AgentTools {
     }
 
     pub(super) fn get_pending_task_inner(&self, args: GetPendingTaskArgs) -> ToolResult<String> {
+        if let Some(bound) = self.bound_task_id.as_deref()
+            && args.task_id.as_deref() != Some(bound)
+        {
+            return Err(problem(format!("tool context is bound to task '{bound}'")));
+        }
         let bus = self
             .task_bus
             .as_ref()
             .ok_or_else(|| problem("delegate task bus is not enabled"))?;
-        let Some(task) = bus.claim_pending_task(args.task_id.as_deref())? else {
+        let Some(response) = bus.claim_prepared(args.task_id.as_deref(), |task| {
+            self.task_payload(task, true)
+        })?
+        else {
             return Ok(serde_json::json!({
                 "has_task": false,
                 "message": "No pending delegated task."
             })
             .to_string());
         };
+        Ok(response)
+    }
+
+    pub fn task_payload(
+        &self,
+        task: &crate::task_bus::TaskRecord,
+        include_context: bool,
+    ) -> Result<String, crate::task_bus::TaskBusError> {
         let read_only = task.template.is_some_and(TaskTemplate::is_read_only);
         let mut template_instructions = task.template.map(|t| t.instructions().to_owned());
         if let (Some(instructions), Some(nonce)) = (&mut template_instructions, &task.nonce) {
@@ -48,8 +64,14 @@ impl AgentTools {
         if let Some(instr) = &template_instructions {
             protocol_parts.push(instr.clone());
         }
+        if task.require_task_id {
+            protocol_parts.push(format!(
+                "SWARM MODE: Pass task_id=\"{}\" in EVERY tool call (workspace_snapshot, code_outline, code_search, batch_read, git_diff, safe_patch, scoped_exec, shell_exec, rollback_last, read_image, report_task_done). Calls missing or mismatching task_id are rejected.",
+                task.task_id
+            ));
+        }
         let acceptance_gate_notice = if !read_only && !task.acceptance_commands.is_empty() {
-            let notice = "ACCEPTANCE GATE: When you call report_task_done(status=\"completed\"), the gateway will automatically execute acceptance_commands on the server. If any command fails, the task remains Running and will be returned to you with failure details to fix.".to_owned();
+            let notice = "ACCEPTANCE GATE: report_task_done(status=\"completed\") runs acceptance_commands once per acceptance_attempt (default 1). After fixing a failure, pass next_acceptance_attempt as acceptance_attempt. Repeating a round returns the recorded result. Exhausting the limit ends the task.".to_owned();
             protocol_parts.push(notice.clone());
             Some(notice)
         } else {
@@ -62,12 +84,15 @@ impl AgentTools {
             "template": task.template,
             "template_instructions": template_instructions,
             "prompt": task.prompt,
+            "prompt_truncated_bytes": task.prompt_truncated_bytes,
             "constraints": task.constraints,
             "acceptance_criteria": task.acceptance_criteria,
             "acceptance_commands": task.acceptance_commands,
             "acceptance_cwd": task.acceptance_cwd,
             "acceptance_timeout_sec": task.acceptance_timeout_sec,
             "max_acceptance_retries": task.max_acceptance_retries,
+            "acceptance_attempts": task.acceptance_attempts,
+            "acceptance_pending": task.acceptance_pending,
             "acceptance_gate_notice": acceptance_gate_notice,
             "context_files": task.context_files,
             "allowed_write_globs": task.allowed_write_globs,
@@ -77,8 +102,8 @@ impl AgentTools {
             "base_head": task.base_head,
             "protocol_reminder": protocol_parts.join("\n")
         });
-        if let Some(nonce) = task.nonce {
-            payload["nonce"] = serde_json::Value::String(nonce);
+        if let Some(nonce) = &task.nonce {
+            payload["nonce"] = serde_json::Value::String(nonce.clone());
         }
         let mut count = task.prompt_redactions;
         for field in [
@@ -102,31 +127,276 @@ impl AgentTools {
                 }
             }
         }
-        let mut inline = Vec::new();
-        let mut remaining = self.response_bytes.min(8 * 1024) / 2;
-        for file in task.context_files.iter().take(8) {
-            if remaining == 0 || file.len() > 512 {
-                break;
-            }
-            if let Ok(resolved) = self.resolve_read_path(file)
-                && let Ok(text) = super::helpers::read_text(&resolved.path)
+        let response = json_with_count(payload.clone(), count);
+        if response.len() > self.response_bytes {
+            return Err(crate::task_bus::TaskBusError::InvalidInput(format!(
+                "task response exceeds the configured budget ({} bytes required, {} available); shorten the task or increase max_response_bytes",
+                response.len(),
+                self.response_bytes
+            )));
+        }
+        if !include_context {
+            return Ok(response);
+        }
+        let context_budget = context_files_budget(self.response_bytes);
+        let response_limit = self
+            .response_bytes
+            .min(response.len().saturating_add(context_budget));
+        payload["context_budget_bytes"] = serde_json::json!(context_budget);
+        payload["auto_context"] = serde_json::json!(task.auto_context);
+        let mut requested = task
+            .context_files
+            .iter()
+            .cloned()
+            .map(|raw| (raw, None))
+            .collect::<Vec<_>>();
+        let parsed_explicit = task
+            .context_files
+            .iter()
+            .filter_map(|raw| crate::context_files::parse_context_anchor(raw).ok())
+            .collect::<Vec<_>>();
+        if task.auto_context {
+            let root = self.sandbox.root().to_path_buf();
+            let explicit_paths = parsed_explicit
+                .iter()
+                .map(|anchor| anchor.path.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            for (path, reason) in
+                crate::context_files::suggest_auto_context_paths(&parsed_explicit, |relative| {
+                    root.join(relative).is_file()
+                })
             {
-                let (safe, hits) = self
-                    .redactor
-                    .redact_counted(crate::redact::text_kind_for_path(&resolved.path), &text);
+                if !explicit_paths.contains(&path) {
+                    requested.push((path, Some(reason)));
+                }
+            }
+        }
+        let mut context = Vec::<serde_json::Value>::new();
+        let mut delivered = Vec::new();
+        let mut omitted = Vec::<serde_json::Value>::new();
+        for (index, (raw, auto_reason)) in requested.into_iter().enumerate() {
+            let safe_anchor = self.redactor.redact(TextKind::Source, &raw);
+            if index >= 32 {
+                omitted.push(serde_json::json!({
+                    "index": index,
+                    "path": safe_anchor,
+                    "reason": "item_limit"
+                }));
+                continue;
+            }
+            let anchor = match crate::context_files::parse_context_anchor(&raw) {
+                Ok(anchor) => anchor,
+                Err(error) => {
+                    omitted.push(serde_json::json!({
+                        "index": index,
+                        "path": safe_anchor,
+                        "reason": format!("invalid_anchor: {error}")
+                    }));
+                    continue;
+                }
+            };
+            let resolved = match self.resolve_read_path(&anchor.path) {
+                Ok(resolved) if resolved.path.is_file() => resolved,
+                Ok(_) => {
+                    omitted.push(serde_json::json!({
+                        "index": index,
+                        "path": safe_anchor,
+                        "reason": "not_a_regular_file"
+                    }));
+                    continue;
+                }
+                Err(_) => {
+                    omitted.push(serde_json::json!({
+                        "index": index,
+                        "path": safe_anchor,
+                        "reason": "missing_or_unavailable"
+                    }));
+                    continue;
+                }
+            };
+            let raw_text = match super::helpers::read_text(&resolved.path) {
+                Ok(text) => text,
+                Err(_) => {
+                    omitted.push(serde_json::json!({
+                        "index": index,
+                        "path": safe_anchor,
+                        "reason": "unreadable"
+                    }));
+                    continue;
+                }
+            };
+            let (safe_text, hits) = self
+                .redactor
+                .redact_counted(crate::redact::text_kind_for_path(&resolved.path), &raw_text);
+            let lines = safe_text.lines().collect::<Vec<_>>();
+            let total_lines = lines.len();
+            if total_lines == 0 {
+                omitted.push(serde_json::json!({
+                    "index": index,
+                    "path": safe_anchor,
+                    "reason": "empty_file"
+                }));
+                continue;
+            }
+            let (start, mut end, reason, selection_truncated) =
+                if let (Some(start), Some(end)) = (anchor.start_line, anchor.end_line) {
+                    if start > total_lines {
+                        omitted.push(serde_json::json!({
+                            "index": index,
+                            "path": safe_anchor,
+                            "reason": "range_out_of_bounds"
+                        }));
+                        continue;
+                    }
+                    (start, end.min(total_lines), "explicit_range", false)
+                } else if let Some(symbol) = &anchor.symbol {
+                    let Some(symbols) = crate::symbols::extract(&resolved.path, &raw_text) else {
+                        omitted.push(serde_json::json!({
+                            "index": index,
+                            "path": safe_anchor,
+                            "reason": "symbols_unsupported"
+                        }));
+                        continue;
+                    };
+                    let found = match crate::context_files::unique_symbol(&symbols, symbol) {
+                        Ok(found) => found,
+                        Err(reason) => {
+                            omitted.push(serde_json::json!({
+                                "index": index,
+                                "path": safe_anchor,
+                                "reason": reason
+                            }));
+                            continue;
+                        }
+                    };
+                    (
+                        found.lines.0,
+                        found.lines.1.min(total_lines),
+                        "symbol_anchor",
+                        false,
+                    )
+                } else {
+                    (
+                        1,
+                        total_lines.min(200),
+                        auto_reason.unwrap_or("explicit_path"),
+                        total_lines > 200,
+                    )
+                };
+            if start == 0 || end < start {
+                omitted.push(serde_json::json!({
+                    "index": index,
+                    "path": safe_anchor,
+                    "reason": "invalid_range"
+                }));
+                continue;
+            }
+            let digest = crate::read_output::sha256_hex(raw_text.as_bytes());
+            let safe_path = self
+                .redactor
+                .redact(TextKind::Source, &resolved.display_path);
+            let make_section = |end_line: usize, truncated: bool| {
+                let mut section = serde_json::json!({
+                    "path": safe_path,
+                    "start_line": start,
+                    "end_line": end_line,
+                    "sha256_prefix": &digest[..16],
+                    "text": lines[start - 1..end_line].join("\n"),
+                    "reason": reason,
+                });
+                if truncated {
+                    section["truncated"] = serde_json::json!(true);
+                    section["next_start_line"] = serde_json::json!(end_line + 1);
+                } else if selection_truncated {
+                    section["file_truncated"] = serde_json::json!(true);
+                }
+                section
+            };
+            let fits = |trial: &[serde_json::Value], payload: &mut serde_json::Value| {
+                payload["context"] = serde_json::json!(trial);
+                json_with_count(payload.clone(), count + hits).len() <= response_limit
+            };
+            let mut chosen = None;
+            let mut trial = context.clone();
+            trial.push(make_section(end, false));
+            if fits(&trial, &mut payload) {
+                chosen = Some((end, false));
+            } else {
+                let mut low = start;
+                let mut high = end.saturating_sub(1);
+                while low <= high {
+                    let middle = low + (high - low) / 2;
+                    let mut candidate_context = context.clone();
+                    candidate_context.push(make_section(middle, true));
+                    if fits(&candidate_context, &mut payload) {
+                        chosen = Some((middle, true));
+                        low = middle.saturating_add(1);
+                    } else if middle == 0 {
+                        break;
+                    } else {
+                        high = middle - 1;
+                    }
+                }
+            }
+            payload["context"] = serde_json::json!(context);
+            if let Some((chosen_end, truncated)) = chosen {
+                end = chosen_end;
+                context.push(make_section(end, truncated));
+                delivered.push((index, safe_anchor, hits));
                 count += hits;
-                let safe = crate::guard::truncate_utf8(&safe, remaining, "\n[context truncated]");
-                remaining = remaining.saturating_sub(safe.len());
-                inline.push(serde_json::json!({
-                    "path": self.redactor.redact(TextKind::Source, &resolved.display_path),
-                    "text": safe,
+                payload["context"] = serde_json::json!(context);
+            } else {
+                omitted.push(serde_json::json!({
+                    "index": index,
+                    "path": safe_anchor,
+                    "reason": "budget"
                 }));
             }
         }
-        if !inline.is_empty() {
-            payload["context"] = inline.into();
+        // Diagnostics are optional and may be larger than all delivered source
+        // snippets. Keep the first explicit snippets before detailed omissions,
+        // and never let diagnostics replace the task receipt with a budget error.
+        let mut omitted_count = omitted.len();
+        omitted.truncate(32);
+        loop {
+            let object = payload.as_object_mut().expect("task payload is an object");
+            if omitted.is_empty() {
+                object.remove("context_omitted");
+            } else {
+                object.insert("context_omitted".into(), serde_json::json!(omitted));
+            }
+            if omitted_count > omitted.len() {
+                object.insert(
+                    "context_omitted_count".into(),
+                    serde_json::json!(omitted_count),
+                );
+            }
+            if context.is_empty() {
+                object.remove("context");
+            } else {
+                object.insert("context".into(), serde_json::json!(context));
+            }
+            let candidate = json_with_count(payload.clone(), count);
+            if candidate.len() <= response_limit {
+                return Ok(candidate);
+            }
+            if omitted.pop().is_some() {
+                continue;
+            }
+            let Some((index, path, hits)) = delivered.pop() else {
+                // With no room for optional metadata, the original bounded
+                // receipt still claims the task and supplies its instructions.
+                return Ok(response);
+            };
+            context.pop();
+            count = count.saturating_sub(hits);
+            omitted_count += 1;
+            omitted.push(serde_json::json!({
+                "index": index,
+                "path": path,
+                "reason": "budget"
+            }));
         }
-        Ok(json_with_count(payload, count))
     }
 
     pub async fn report_task_done(
@@ -148,6 +418,11 @@ impl AgentTools {
         args: ReportTaskDoneArgs,
         cancel: CancellationToken,
     ) -> ToolResult<String> {
+        if let Some(bound) = self.bound_task_id.as_deref()
+            && args.task_id != bound
+        {
+            return Err(problem(format!("tool context is bound to task '{bound}'")));
+        }
         let bus = self
             .task_bus
             .as_ref()
@@ -163,8 +438,14 @@ impl AgentTools {
             "risk_points": args.risk_points,
         });
         redacted += self.redactor.redact_value(&mut sanitized);
+        if crate::budgets::encode_json(&sanitized, crate::budgets::TASK_INPUT_BYTES).is_err() {
+            return Err(problem(
+                "task report exceeds 1 MiB after encoding; shorten the report",
+            ));
+        }
         let args = ReportTaskDoneArgs {
             task_id: args.task_id,
+            acceptance_attempt: args.acceptance_attempt,
             status: args.status,
             summary: serde_json::from_value(sanitized["summary"].take())?,
             changed_files: serde_json::from_value(sanitized["changed_files"].take())?,
@@ -179,25 +460,29 @@ impl AgentTools {
             ));
         }
         if args.status == ReportStatus::Completed {
-            if task.status == TaskStatus::Completed {
-                return Ok(serde_json::json!({
-                    "recorded": true,
-                    "task_id": task.task_id,
-                    "status": task.status,
-                })
-                .to_string());
-            }
-            if task.status.is_terminal() {
-                return Err(problem(format!(
-                    "task {} is already finalized with status {:?}",
-                    task.task_id, task.status
-                )));
-            }
             if !task.acceptance_commands.is_empty() {
                 let _operation = tokio::select! {
                     _ = cancel.cancelled() => return Err(problem("execution was cancelled")),
                     operation = self.mutation.lock() => operation,
                 };
+                let task = bus.get_task(&args.task_id)?.task;
+                let attempt = args.acceptance_attempt.unwrap_or(1);
+                if let Some(previous) = task
+                    .acceptance_history
+                    .iter()
+                    .find(|a| a.attempt == attempt)
+                {
+                    if !previous.passed {
+                        return Ok(acceptance_failure(&task, previous, redacted));
+                    }
+                    return Ok(acceptance_success(&task, redacted));
+                }
+                if task.status.is_terminal() {
+                    return Err(problem(format!(
+                        "task {} is already finalized with status {:?}",
+                        task.task_id, task.status
+                    )));
+                }
                 self.check_mutation()?;
                 let cwd = if let Some(ref dir) = task.acceptance_cwd {
                     Some(crate::shell::resolve_cwd_with_sandbox(
@@ -211,6 +496,16 @@ impl AgentTools {
                     .acceptance_timeout_sec
                     .clamp(1, 600)
                     .saturating_mul(1000);
+                if task
+                    .acceptance_commands
+                    .iter()
+                    .any(|cmd| cmd.contains(PLACEHOLDER_PREFIX))
+                {
+                    return Err(problem(
+                        "acceptance command contains a redaction placeholder; submit a new task using environment references",
+                    ));
+                }
+                let _acceptance = bus.begin_acceptance(&task.task_id, attempt)?;
                 let gate_started = std::time::Instant::now();
                 let mut results = Vec::with_capacity(task.acceptance_commands.len());
                 for cmd in &task.acceptance_commands {
@@ -218,57 +513,102 @@ impl AgentTools {
                         return Err(problem("execution was cancelled"));
                     }
                     let cmd_started = std::time::Instant::now();
-                    if cmd.contains(PLACEHOLDER_PREFIX) {
-                        return Err(problem(
-                            "acceptance command contains a redaction placeholder; submit a new task using environment references",
-                        ));
-                    }
                     let kind = text_kind_for_command(cmd);
-                    let mut res = if let Some(preset_spec) = cmd.strip_prefix("preset:") {
-                        let mut parts = preset_spec.split_whitespace();
-                        let preset_name = parts.next().unwrap_or("");
-                        let preset_args: Vec<String> = parts.map(str::to_owned).collect();
-                        if preset_name.is_empty() {
-                            AcceptanceCommandResult {
+                    let preset_request = if cmd.trim_start().starts_with("preset:") {
+                        crate::delegate::parse_preset_acceptance_command(cmd).ok()
+                    } else {
+                        None
+                    };
+                    let cache_context = preset_request.as_ref().and_then(|(name, args)| {
+                        let cwd_relative = match cwd.as_deref() {
+                            Some(path) => {
+                                // Never reuse a root receipt for validation that
+                                // actually runs from an external allowed alias.
+                                let relative = path.strip_prefix(self.sandbox.root()).ok()?;
+                                if relative.as_os_str().is_empty() {
+                                    ".".to_owned()
+                                } else {
+                                    relative.to_string_lossy().replace('\\', "/")
+                                }
+                            }
+                            None => ".".to_owned(),
+                        };
+                        self.executor
+                            .readonly_preset_identity(name, args)
+                            .and_then(|identity| {
+                                crate::verification_cache::prepare(
+                                    self.sandbox.root(),
+                                    &cwd_relative,
+                                    name,
+                                    identity.preset_version,
+                                    &identity.definition_fingerprint,
+                                    args,
+                                )
+                            })
+                    });
+                    let cached = cache_context
+                        .as_ref()
+                        .and_then(crate::verification_cache::VerificationCacheContext::lookup);
+                    let mut res = if let Some(receipt) = cached {
+                        AcceptanceCommandResult {
+                            command: cmd.clone(),
+                            passed: receipt.passed,
+                            exit_code: Some(0),
+                            timed_out: false,
+                            duration_ms: receipt.duration_ms,
+                            output_tail: format!(
+                                "verification cache hit; original_duration_ms={}",
+                                receipt.original_duration_ms.unwrap_or(receipt.duration_ms)
+                            ),
+                            verification: Some(receipt),
+                        }
+                    } else if cmd.trim_start().starts_with("preset:") {
+                        match preset_request.clone() {
+                            Some((preset_name, preset_args)) => {
+                                match self
+                                    .executor
+                                    .execute_with_override(
+                                        &preset_name,
+                                        &preset_args,
+                                        cwd.as_deref(),
+                                        timeout_ms,
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(exec_res) => AcceptanceCommandResult {
+                                        command: cmd.clone(),
+                                        passed: exec_res.passed(),
+                                        exit_code: exec_res.exit_code,
+                                        timed_out: exec_res.status
+                                            == crate::exec::ExecStatus::TimedOut,
+                                        duration_ms: exec_res.elapsed_ms as u64,
+                                        output_tail: {
+                                            redacted += exec_res.redacted;
+                                            exec_res.output
+                                        },
+                                        verification: None,
+                                    },
+                                    Err(err) => AcceptanceCommandResult {
+                                        command: cmd.clone(),
+                                        passed: false,
+                                        exit_code: None,
+                                        timed_out: false,
+                                        duration_ms: cmd_started.elapsed().as_millis() as u64,
+                                        output_tail: err.to_string(),
+                                        verification: None,
+                                    },
+                                }
+                            }
+                            None => AcceptanceCommandResult {
                                 command: cmd.clone(),
                                 passed: false,
                                 exit_code: None,
                                 timed_out: false,
                                 duration_ms: cmd_started.elapsed().as_millis() as u64,
-                                output_tail: "empty preset name".to_owned(),
-                            }
-                        } else {
-                            match self
-                                .executor
-                                .execute_with_override(
-                                    preset_name,
-                                    &preset_args,
-                                    cwd.as_deref(),
-                                    timeout_ms,
-                                    cancel.clone(),
-                                )
-                                .await
-                            {
-                                Ok(exec_res) => AcceptanceCommandResult {
-                                    command: cmd.clone(),
-                                    passed: exec_res.passed(),
-                                    exit_code: exec_res.exit_code,
-                                    timed_out: exec_res.status == crate::exec::ExecStatus::TimedOut,
-                                    duration_ms: exec_res.elapsed_ms as u64,
-                                    output_tail: {
-                                        redacted += exec_res.redacted;
-                                        exec_res.output
-                                    },
-                                },
-                                Err(err) => AcceptanceCommandResult {
-                                    command: cmd.clone(),
-                                    passed: false,
-                                    exit_code: None,
-                                    timed_out: false,
-                                    duration_ms: cmd_started.elapsed().as_millis() as u64,
-                                    output_tail: err.to_string(),
-                                },
-                            }
+                                output_tail: "invalid preset acceptance command".to_owned(),
+                                verification: None,
+                            },
                         }
                     } else {
                         match crate::shell::execute_configured(
@@ -303,6 +643,7 @@ impl AgentTools {
                                     timed_out: proc_res.timed_out,
                                     duration_ms: proc_res.duration_ms,
                                     output_tail: combined,
+                                    verification: None,
                                 }
                             }
                             Err(err) => AcceptanceCommandResult {
@@ -312,9 +653,19 @@ impl AgentTools {
                                 timed_out: false,
                                 duration_ms: cmd_started.elapsed().as_millis() as u64,
                                 output_tail: err.to_string(),
+                                verification: None,
                             },
                         }
                     };
+                    if let Some(context) = &cache_context
+                        && res.verification.is_none()
+                    {
+                        let receipt = context.miss_receipt(res.passed, res.duration_ms);
+                        if res.passed {
+                            context.store(&receipt);
+                        }
+                        res.verification = Some(receipt);
+                    }
                     let (command, hits) = self.redactor.redact_counted(kind, &res.command);
                     redacted += hits;
                     res.command = command;
@@ -346,31 +697,9 @@ impl AgentTools {
                             symbol_summary: symbols,
                         },
                     )?;
-                    return Ok(json_with_count(
-                        serde_json::json!({
-                            "recorded": true,
-                            "task_id": record.task_id,
-                            "status": record.status,
-                            "acceptance_passed": true,
-                            "acceptance_attempts": record.acceptance_attempts,
-                            "isolation_branch": record.isolation_branch,
-                            "symbol_summary": record.report.as_ref().and_then(|report| report.symbol_summary.as_ref()),
-                        }),
-                        redacted,
-                    ));
+                    return Ok(acceptance_success(&record, redacted));
                 }
-                let failure_details = results
-                    .iter()
-                    .filter(|r| !r.passed)
-                    .map(|r| {
-                        format!(
-                            "- command: {}\n  exit_code: {:?}, timed_out: {}\n  output_tail:\n{}",
-                            r.command, r.exit_code, r.timed_out, r.output_tail
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let (record, exhausted, attempt_num) = bus.record_acceptance_failure(
+                let (record, _, _) = bus.record_acceptance_failure(
                     &args.task_id,
                     AcceptanceRecordInput {
                         total_duration_ms,
@@ -384,23 +713,14 @@ impl AgentTools {
                         symbol_summary: None,
                     },
                 )?;
-                let error = if exhausted {
-                    format!(
-                        "ACCEPTANCE GATE EXHAUSTED ({attempt_num}/{}):\n{failure_details}",
-                        record.max_acceptance_retries
-                    )
-                } else {
-                    format!(
-                        "ACCEPTANCE GATE FAILED (attempt {attempt_num}/{}). Task is NOT completed yet (status remains Running). Please fix the failures below and call report_task_done(status=\"completed\") again:\n{failure_details}",
-                        record.max_acceptance_retries
-                    )
-                };
-                return Ok(json_with_count(
-                    serde_json::json!({
-                        "recorded": false, "task_id": record.task_id, "status": record.status, "error": error
-                    }),
+                return Ok(acceptance_failure(
+                    &record,
+                    record.acceptance_history.last().expect("recorded attempt"),
                     redacted,
                 ));
+            }
+            if task.status == TaskStatus::Completed {
+                return Ok(serde_json::json!({"recorded":true,"task_id":task.task_id,"status":task.status}).to_string());
             }
         }
         let symbols = if args.status == ReportStatus::Completed {
@@ -448,7 +768,7 @@ impl AgentTools {
     }
 
     pub async fn scoped_exec(&self, args: ScopedExecArgs, cancel: CancellationToken) -> String {
-        self.bounded_mutation_text(self.scoped_exec_inner(args, cancel).await)
+        self.bounded_mutation_text(self.scoped_exec_inner(args, cancel, false).await)
             .text
     }
 
@@ -456,9 +776,10 @@ impl AgentTools {
         &self,
         args: ScopedExecArgs,
         cancel: CancellationToken,
+        lead_main_repo: bool,
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation()?;
+        self.check_mutation_with_lead(lead_main_repo)?;
         // Validation failures are rejected calls, not a failed cargo check.
         self.executor
             .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
@@ -490,22 +811,44 @@ impl AgentTools {
     }
 
     pub async fn shell_exec(&self, args: ShellExecArgs, cancel: CancellationToken) -> String {
+        self.shell_exec_with_lead(args, cancel, false).await
+    }
+
+    pub(super) async fn shell_exec_with_lead(
+        &self,
+        args: ShellExecArgs,
+        cancel: CancellationToken,
+        lead_main_repo: bool,
+    ) -> String {
         if !self.allow_shell_exec {
             return "[ERROR] shell_exec is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true".to_owned();
         }
-        self.json_response(self.shell_exec_inner(args, cancel).await, None)
+        self.json_response(
+            self.shell_exec_inner(args, cancel, lead_main_repo).await,
+            None,
+        )
     }
 
     pub(super) async fn shell_exec_inner(
         &self,
         args: ShellExecArgs,
         cancel: CancellationToken,
+        lead_main_repo: bool,
     ) -> ToolResult<String> {
         let _operation = tokio::select! {
             _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
             operation = self.mutation.lock() => operation,
         };
-        self.check_mutation()?;
+        self.check_mutation_with_lead(lead_main_repo)?;
+        if self.confine_writes_to_root {
+            let cwd =
+                crate::shell::resolve_cwd_with_sandbox(&self.sandbox, args.subpath.as_deref())?;
+            if !cwd.starts_with(self.sandbox.root()) {
+                return Err(problem(
+                    "isolated workspace confines writes to the task worktree root",
+                ));
+            }
+        }
         let shell = args.shell.unwrap_or_else(Shell::platform_default);
         let shell_name = match shell {
             Shell::PowerShell => "powershell",
@@ -586,9 +929,64 @@ impl AgentTools {
     }
 }
 
+fn context_files_budget(response_bytes: usize) -> usize {
+    let configured = std::env::var("GEMLATCH_CONTEXT_FILES_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(24 * 1024)
+        .clamp(1024, 256 * 1024);
+    configured.min(response_bytes)
+}
+
 fn json_with_count(mut value: serde_json::Value, count: usize) -> String {
     if count > 0 {
         value["redacted_secrets"] = count.into();
     }
     value.to_string()
+}
+
+fn acceptance_success(task: &crate::task_bus::TaskRecord, redacted: usize) -> String {
+    json_with_count(
+        serde_json::json!({
+            "recorded":true,"task_id":task.task_id,"status":task.status,"acceptance_passed":true,
+            "acceptance_attempts":task.acceptance_attempts,"isolation_branch":task.isolation_branch,
+            "symbol_summary":task.report.as_ref().and_then(|r|r.symbol_summary.as_ref()),
+        }),
+        redacted,
+    )
+}
+fn acceptance_failure(
+    task: &crate::task_bus::TaskRecord,
+    attempt: &crate::task_bus::AcceptanceAttempt,
+    redacted: usize,
+) -> String {
+    let details = attempt
+        .results
+        .iter()
+        .filter(|r| !r.passed)
+        .map(|r| {
+            format!(
+                "- command: {}\n  exit_code: {:?}, timed_out: {}\n  output_tail:\n{}",
+                r.command, r.exit_code, r.timed_out, r.output_tail
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let number = attempt.attempt;
+    let limit = task.max_acceptance_retries;
+    let next = (!task.status.is_terminal()).then_some(task.acceptance_attempts + 1);
+    let message = if number >= limit {
+        format!("ACCEPTANCE GATE EXHAUSTED ({number}/{limit})")
+    } else {
+        format!("ACCEPTANCE GATE FAILED (attempt {number}/{limit})")
+    };
+    let retry = next
+        .map(|n| {
+            format!(" Fix the failures and call report_task_done with acceptance_attempt={n}.")
+        })
+        .unwrap_or_default();
+    json_with_count(
+        serde_json::json!({"recorded":false,"task_id":task.task_id,"status":task.status,"acceptance_attempt":number,"next_acceptance_attempt":next,"error":format!("{message}.{retry}\n{details}")}),
+        redacted,
+    )
 }

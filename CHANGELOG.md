@@ -1,6 +1,14 @@
 # Changelog / 更新说明
 
-## 0.6.2 (2026-12-26)
+## 0.8.2 (2026-12-26)
+
+合并 [DicSeek/gemlatch v0.8.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.1) 和本分支 v0.6.2 的改动。保留代码上下文、并发委派、Web Lead、任务恢复、20B 托盘图标和 Desktop Commander Remote 独立控制。委派和 Web Lead 仍须显式开启。
+
+- 在 allowlist.toml 顶层配置可选的 `extra_write_roots`。快照恢复重新检查授权，工作树隔离和只读限制继续生效。
+- Windows 启动脚本支持专用 ngrok 配置、直连和自动记录域名，默认关闭流量检查，隐藏私密地址并避免写入剪贴板。
+- Windows 包包含[托盘入口](https://github.com/exfeitu/gemlatch/blob/v0.8.2/scripts/tray/README.md)。升级时保留原有 allowlist、密钥、ngrok-local.yml、.runtime、托盘配置和工作区。请勿将本机配置上传或公开分享。
+
+### Fork v0.6.2 (2026-12-26)
 
 ### Windows 托盘
 
@@ -14,6 +22,162 @@
 - The Windows archive includes the optional tray and 20B icon source. Existing settings are preserved. New installations start with automatic service startup disabled.
 - See gateway, ngrok tunnel and Desktop Commander Remote status separately. Start or stop the gateway and tunnel together, and manage Remote independently.
 - Starting from the tray no longer copies a private MCP endpoint. Explicit copying requires a matching active tunnel. Log views show sanitized events.
+
+## 0.8.1 (2026-12-23)
+
+- **Model menu compatibility / 模型菜单兼容 (#58)**: `TaskReasoning::Everyday` / `Auto` now prefer `Helium` and fall back to legacy `Hydrogen` via `TaskReasoning::web_model_candidates()`; `advice.rs` classifies `helium` as `ModelTier::Standard` and derives synthetic cooldown checks from the candidate list. CLI help and `docs/delegate-guide.md` updated. / `Everyday` / `Auto` 档位改为优先匹配 `Helium` 并兼容回退旧版 `Hydrogen`，同步更新并发建议器与文档。
+- **Cold-start `@mention` auto-chip detection / 冷启动 `@mention` 自动转 chip 检测 (#61, Refs #54)**: Accept a verified real `inline-chip` when Gemini Web auto-converts an exact `@<app>` on cold start or fast insert without opening `.at-mentions-v2-panel` (plain typed text remains fail-closed), skip redundant DOM clicks when auto-chipped, extend the cold-start menu wait from `5s` to `8s`, and include actionable recovery guidance on `stage=menu_not_found`. Adds live custom-MCP and auto-chip mention fixtures plus E2E tests. / 修复冷启动或快速输入时 Gemini 自动将 `@<app>` 转为 `inline-chip` 不弹窗导致的误报 `stage=menu_not_found`，纯文本仍保持 fail-closed，并将等待上限放宽到 `8s` 且补充恢复提示。
+- **Windows script fixes / Windows 脚本修复 (#60, Refs #54)**: Restrict `scripts/stop.ps1` strict-mode iteration to `Gateway` / `Tunnel` process objects with required fields; extract `Wait-PublicMcpReady` and `Format-RedactedProbeError` in `scripts/start.ps1` (`15s` request / `60s` total HTTPS initialize timeout with redacted `last error:` and PS 5.1-safe `Read-TunnelLog` 429 check); convert the two `-EnableWebLead` hint lines in `scripts/start-delegate.bat` to pure ASCII to avoid `chcp 65001` offset parsing glitches. / 修复 `stop.ps1` 严格模式遍历布尔字段报错、放宽 `start.ps1` 公网握手超时并输出脱敏错误、修复 `start-delegate.bat` 的 `-EnableWebLead` 提示行 `chcp 65001` 解析偏移。
+- **Telemetry & repository hygiene / 遥测与仓库规范 (#50, #51)**: Extract `approval_tool` and persist task telemetry fields, adopt `.tracejit.toml` and explicit MSRV `1.96.0` CI job, and streamline the README hero around quota comparison and 3-step quick start. / 提取并持久化 `approval_tool` 等任务遥测字段，接入 `.tracejit.toml` 与 MSRV `1.96.0` 检查，并精简 README 首页。
+
+## 0.8.0 (2026-12-17)
+
+### Release checks / 发布前修正
+
+- Preserve qualified symbols and per-file anchors in code evidence. Report ambiguous fragments and 200-line previews. / 修正同名方法串读和跨文件符号误匹配，明确报告歧义与片段截断。
+- Exclude cumulative merge failures from direct candidates. Isolate cache tests from inherited Git configuration. / 累计预检失败的任务退出直接合并候选，缓存测试隔离宿主 Git 配置。
+
+### Efficiency rollout / 效率优化落地
+
+- **Precise context delivery / 精准上下文投递**: `context_files` now defaults to a 24 KiB budget configurable with `GEMLATCH_CONTEXT_FILES_BYTES`, supports `path:start-end` and `path#symbol` anchors, keeps redaction/sensitive-path checks and omission receipts, and adds opt-in `auto_context` for associated tests and key configuration. / 解除 4 KiB 硬截断，新增行范围/符号锚点、默认关闭的自动上下文与完整 `context_omitted` 回执。
+- **Structured code evidence / 结构化取证**: `code_context` accepts explicit `patterns`/`symbols`/`paths`, returns compact workspace/symbol/match evidence by default, inlines fragments only when requested or converged, enforces strict `max_bytes`, and binds continuation cursors to the request. / `code_context` 改为显式锚点、紧凑索引、收敛片段、硬字节预算和请求绑定游标。
+- **Wake and idempotency / 唤醒与幂等**: `batch_submit` persists deterministic idempotency mappings and rejects same-key/different-content requests; `batch_wait` adds `wake_on="terminal"|"any_change"`, 10-second Progress heartbeats with 60–90 second waits, and 14-second fallback. Terminal handoffs expose compact results, report/patch handles, symbol summaries, and `merge_readiness`. / 新增提交幂等、终态/任意变化唤醒、Progress 保活与句柄化 handoff。
+- **Compile and merge reuse / 编译与合并复用**: isolated worktrees support bounded per-base Cargo target pools (`GEMLATCH_CARGO_TARGET_POOL_SIZE`), pass through validated `RUSTC_WRAPPER`, expose preparation timing, and add opt-in read-only `git status --short` verification caching (`GEMLATCH_VERIFICATION_CACHE=1`, cache directory configurable). Batch finalization runs a temporary-index merge preflight and returns direct candidates, overlapping files, conflict pairs, and suggested order. / 新增有界 Cargo target 池、验证指纹缓存和只读临时索引合并预检。
+- **Scheduling and observability / 调度与观测**: ready-queue ordering prioritizes estimated critical path and downstream fanout while preserving manifest order without samples; Layer A metrics now auto-populate worktree preparation, MCP bytes, rate-limit retries, verification attempts/cache hits, and merge-preflight time. `scripts/metrics_harness.py` safely aggregates allowlisted Layer A/B numbers; `scripts/paired_benchmark.py` defines 15 frozen fixtures and ABAB/ABBA paired raw/adjusted speedups without fabricating measurements. / 关键路径排序、自动指标、白名单指标聚合与 15 个 fixture 配对基准。
+- **Host adaptation / 宿主适配**: `install-rule` defaults to Hybrid (short resident rule + full on-demand skill), preserves `always_on`/`skill`, and adds Codex MCP TOML installation using `http://127.0.0.1:3006/mcp` plus `bearer_token_env_var = "GEMLATCH_MCP_KEY"`; `/mcp` and `/mcp/lead` accept constant-time Bearer authentication. Added read-only `batch_concurrency_advice` for DAG width, exclusive groups, overlapping writes, model-tier ceilings, and cooldowns. / Hybrid 规则/Skill、Codex 正式 MCP 配置、Bearer 路由和只读并发建议器。
+
+### Web Lead Mode & Dual-Lead Coexistence / Web Lead 模式与双主控共存
+
+- **Safe-by-default opt-in (`--enable-web-lead`)**: Adds Web Lead Mode built on `v0.7.2`, allowing Gemini Web (`@MY-Lead` in the user's regular browser) to act as an independent Lead orchestrator alongside local hosts (Antigravity / Claude Code / Codex) with zero config breakage. Disabled by default; requires `--enable-delegate`. When disabled, `/mcp/lead/*` always returns HTTP `404`. / 新增基于 `v0.7.2` 的 Web Lead 模式，允许日常浏览器中的 Gemini 网页端（`@MY-Lead`）与本地宿主零配置改动共存并独立编排蜂群。默认关闭，需显式开启 `--enable-delegate` 与 `--enable-web-lead`；未开启时 `/mcp/lead/*` 一律返回 HTTP `404`。
+- **Three-role physical isolation (dual endpoint + dual 256-bit keys)**:
+  - `LocalHost` (`http://127.0.0.1:3006/mcp/{secret_key}`, loopback + local headers): all **18/19/20** tools (9 core base tools including `code_context` + worker + orchestration + lead).
+  - `WebLead` (`https://<tunnel>/mcp/lead/{lead_key}`, separate 256-bit `lead.key` and `.runtime/current-lead-mcp-url.txt`): **16/17/18** tools; read-only tools work without `task_id` during active swarms (or pass an active `task_id` for read-only worktree passthrough), write/exec tools run on the main repo when all active workers are isolated (blocked with a structured conflict error if a non-isolated worker holds the main-repo lease), and `get_pending_task` / `report_task_done` are hidden and hard-rejected.
+  - `Worker` (`https://<tunnel>/mcp/{secret_key}`, `Chrome-GemLatch` CDP 9222): **11/12/13** tools; `batch_*` and `workspace_switch` are hidden and hard-rejected, with an anti-recursion depth guard rejecting `depth >= 1` or active Worker `task_id` on `batch_submit`.
+- **CLI flags & startup scripts**: Added `--enable-web-lead`, `--lead-key-file <PATH>` (defaults to `lead.key` alongside `secret.key`), `--rotate-lead-key`, and `--max-global-workers <1..=8>` (default `4`, shared across `LocalHost` batches, `WebLead` batches, and standalone `--concurrent` tasks). Updated `scripts/start.ps1` and `scripts/start-delegate.bat` with `-EnableWebLead`, `-RotateLeadKey`, `-MaxGlobalWorkers <N>`, and `.runtime/current-lead-mcp-url.txt` output (respects `-RedactUrl`). / 新增 `--enable-web-lead`、`--lead-key-file`、`--rotate-lead-key` 与 `--max-global-workers`（默认 `4`，范围 `1..=8`），并同步升级 Windows 启动脚本。
+- **New & enhanced Lead/orchestration tools**:
+  - `batch_list` (read-only, auto-runs without approval card): lists active and recent batches with `batch_id`, `origin` (`local_host` | `web_lead`), `status`, `completed/total`, timestamps, and `workspace_root`.
+  - `workspace_switch` (destructive, approval card): Lead/Host tool reusing `WorkspaceManager::switch_root` (idle-only, inherits all lock/lease/in-flight guards; on Web Lead requires `--unrestricted-fs`).
+  - `batch_wait`: `wake_on="terminal"` by default or `"any_change"`; Progress heartbeats permit up to 90s (60s default) and non-Progress hosts fall back to 14s. Returns changed items, next token, resync status, compact results, merge readiness, and `recommended_next_action`.
+  - `batch_submit`: supports optional top-level & per-item `workspace_root` (requires `--unrestricted-fs` or allowed root policy) for cross-project scheduling without mutating the gateway's default root; stamps `origin` (`local_host` | `web_lead`); cross-lead `batch_cancel` records original `origin` and `cancelled_by`.
+- **Diagnostics & defense-in-depth**: `/health` adds `"web_lead"` and `"max_global_workers"` (never exposes keys). `gemlatch doctor` adds Web Lead reachability and dual-key isolation (`lead.key != secret.key`) checks. `lead.key` and `.runtime/current-lead-mcp-url.txt` are added to `protected_paths` (enforced even in `--unrestricted-fs`) and `lead_key` is registered in `Redactor::with_exact_secret`. / `/health` 新增 `web_lead` 与 `max_global_workers` 字段；`gemlatch doctor` 新增 Web Lead 可达性与双密钥隔离校验；`lead.key` 与 `.runtime/current-lead-mcp-url.txt` 纳入永久受保护路径并注册到精确密钥脱敏器。
+
+## 0.7.2 (2026-12-17)
+
+- Windows: fix delegate startup and E2E health checks to count six delegation/batch tools (#42). / 修复 Windows 委派启动与 E2E 健康检查工具数错误导致的启动超时。
+- Delegation: read the newest reply even when it is zero-sized and earlier replies remain visible; recover complete result markers from textContent when innerText is empty or truncated (#41). / 统一页面探测与最终回复读取，补齐后台最新回复与不完整 innerText 的回退。
+- Model gate: prefer the accessible current-model label and preserve spaces between nested label nodes, so Neon High is not misread as NeonHigh (#43). / 优先读取可访问模型标签，并保留子节点间的词边界。
+- Model gate: when Task mode exposes no model evidence, stop before sending and explain how to restore a verifiable model picker (#43). / 无模型证据时明确提示无法验证，不将 Task 模式推断为 Neon。
+- Tests: cover background replies, split model labels, missing model controls, and every Windows tool-count combination; verify the startup script inside the final Windows archive. / 补齐回归测试，并校验最终 Windows 发布包内的启动脚本。
+- Docs: record the reporter-confirmed Google sensitive-information policy limitation and session-separation guidance (#31). / 补充 Google 风控限制及报告者确认的会话隔离处理方式。
+
+## 0.7.1 (2026-12-16)
+
+- **Batch / 批处理** — `batch_submit` now launches a detached background scheduler that keeps running after the CLI returns, with a per-batch stderr log and a `batch-state` token so `batch_wait` only wakes on real state changes. / `batch_submit` 现在启动独立后台调度器，CLI 返回后继续运行，并为每个批次保留 stderr 日志与 `batch-state` 令牌，`batch_wait` 只在状态真正变化时唤醒。
+- **Batch / 批处理** — `batch_submit`, `batch_status`, `batch_wait`, and `batch_cancel` are only served to requests verified as local. Requests carrying proxy, tunnel, or browser-origin forwarding headers are rejected fail-closed, so a public `/mcp/<key>` endpoint cannot orchestrate host batches. / `batch_submit`、`batch_status`、`batch_wait` 与 `batch_cancel` 仅对已验证的本地请求开放。携带代理、隧道或浏览器来源转发头的请求一律拒绝，公网 `/mcp/<key>` 端点无法编排宿主机批次。
+- **Observability / 可观测性** — Reports now include `metrics` with queue wait, CDP dispatch wait, generation, MCP tool call count and time, acceptance, and total durations for both tasks and batches. / 报告新增 `metrics`，包含任务与批次的排队等待、CDP 派发等待、生成、MCP 工具调用次数与耗时、验收及总时长。
+- **Delegation / 委派** — `get_pending_task` now advertises `idempotentHint: true`. Gemini Web had shown a confirmation card before every call, which made `gemlatch delegate` exit with code `4` before any task could start. / `get_pending_task` 现在声明 `idempotentHint: true`。此前 Gemini 每次调用前都弹出授权卡，导致 `gemlatch delegate` 在任务开始前就以退出码 `4` 结束。
+- **Delegation / 委派** — Detect a new reply even when Gemini Web's virtual scroller keeps the rendered `message-content` count flat at `10`. Long `--continue` chats no longer time out on `recon` / `review` after about ten turns. / 当 Gemini 虚拟滚动把渲染中的 `message-content` 数量稳定在 `10` 条时，也能识别新回复。长对话 `--continue` 在约十轮之后执行 `recon` / `review` 不再超时。
+- **Delegation / 委派** — Fall back to zero-size message nodes and `textContent` when the Chrome window is minimized or hidden, where `innerText` is empty. / Chrome 窗口最小化或隐藏时 `innerText` 为空，此时回退读取零尺寸节点与 `textContent`。
+- **Delegation / 委派** — Clear the Gemini Web input box before every dispatch, with or without an `@mention`, so an aborted attempt cannot leave a draft that pollutes the next chat. / 每次派发前都清空 Gemini Web 输入框（无论是否带 `@mention`），失败尝试不再留下污染下一次会话的草稿。
+- **install-rule** — Add `--mode skill` to write an on-demand `SKILL.md` instead of an always-on rule. It costs no context in ordinary chats and only triggers on an explicit request. / 新增 `--mode skill`，写入按需触发的 `SKILL.md` 而非常驻规则。日常对话不占用上下文，仅在明确要求时触发。
+
+### English Summary (0.7.1)
+
+- `batch_submit` launches a detached background scheduler with per-batch stderr logs and a `batch-state` token, so `batch_wait` only wakes on real state changes.
+- `batch_submit`, `batch_status`, `batch_wait`, and `batch_cancel` are served only to requests verified as local. Proxy, tunnel, and browser-origin forwarding headers are rejected fail-closed, so a public `/mcp/<key>` endpoint cannot orchestrate host batches.
+- Reports include `metrics` with queue wait, CDP dispatch wait, generation, MCP tool calls and time, acceptance, and total durations for tasks and batches.
+- `get_pending_task` advertises `idempotentHint: true`, so Gemini Web no longer shows a confirmation card that aborted every delegation with exit code `4`.
+- New replies are detected even when the virtual scroller keeps the rendered reply count flat, so long `--continue` chats no longer time out on `recon` / `review`.
+- Zero-size message nodes and `textContent` are used when a minimized or hidden window leaves `innerText` empty.
+- The Gemini Web input box is cleared before every dispatch, so an aborted attempt cannot leave a draft behind.
+- `gemlatch install-rule --mode skill` writes an on-demand `SKILL.md` instead of an always-on rule.
+
+## 0.7.0 (2026-12-16)
+
+- **Swarm Mode — 蜂群并发模式（最高 8 路并发）**：
+  - **单任务独立并发与增量唤醒（`gemlatch delegate --concurrent`）**：支持主 Agent（Antigravity / Claude Code / Cursor）并行拉起多个独立后台委派，任意一个任务完工即立刻返回并唤醒主 Agent 推进下一步，其余任务继续后台运行，消除批处理木桶效应（并发写任务强制 `--isolate`，与 `--force` / `--continue` / `--tab-url` 互斥）。
+  - **批量 DAG 蜂群编排（`gemlatch delegate-batch --max-parallel 1..=8`）**：默认保持串行 `1`，显式开启并发后支持 Manifest v2 声明式 `depends_on` DAG 依赖、`exclusive_group` 互斥组、`access` 读写分层与 `allow_write` 重叠预检；并发写任务自动固定同一共享 `base_head` SHA 并检出各自独立 `git worktree`，即便在 `--unrestricted-fs` 下仍强制锁定写入根围栏。
+  - **单一 MCP 端点多任务路由**：全量 MCP 工具 schema 新增可选 `task_id` 参数，蜂群/多活跃任务模式下强制按 `task_id` 精确绑定专属 `AgentTools` 与任务总线上下文，缺失或不匹配 fail-closed，彻底杜绝跨任务串线（**升级提示**：老用户在启用蜂群模式前需回 Gemini Web Developer Mode 刷新并重新保存一次 Custom App）。
+  - **跨进程 CDP 标签页原子租约与前台派发互斥锁（`cdp_lease`）**：自动复用空闲 `/app` 页或通过 CDP `/json/new` 自动开新页并加跨进程文件锁；仅把选模式/模型/`@mention`/发送短阶段串行化并错峰（`GEMLATCH_SWARM_STAGGER_MS`，默认 `2000ms`），发送后全部标签页真正并行生成与并行调用 MCP 工具；会话按任务隔离至 `.mcp-trash/delegate-sessions/<task_id>.json`。
+  - **检查点断点续跑与防重放安全**：批次断点落盘于 `.runtime/<port>/batches/<batch_id>.json`（≥64 KiB 清单外置 `<sha256>.manifest` 并校验哈希），新增 `--resume <batch-id>`、`gemlatch task batch-status [<batch-id>] [--summary]` 与 `gemlatch task batch-cancel <batch-id> [--abort-inflight]`；遇限流（`15`）、CAPTCHA、登录门或 Allow/Deny 卡（`4`）立即暂停新派发并保全已完成结果；发送结果不明记录 `send_state_unknown` 永不自动重发。
+- **Gemini Web `@mention` v2 与前端 DOM 适配加固**：拆分 `prepare_prompt` / `submit_prepared_prompt` 并增强 `@mention` 选项与 chip 识别、光标收拢及脱敏诊断；`selectors.toml` 支持 `mention_chip` / `mention_option` 覆盖，并新增离线回归固件 `tests/gemini_mention_fixtures.js`。
+- **Windows Edge 自动回退与英文界面默认入口**：`scripts/start-chrome.ps1` 默认打开 `https://gemini.google.com/app?hl=en`，未找到 Chrome 时自动回退到 Microsoft Edge（`msedge.exe`）并使用独立 `gemlatch-edge-profile`，同步更新 `gemlatch doctor` 提示。
+- **派单脚本全面同步**：`examples/dispatch-delegate.ps1` 与 `examples/dispatch-delegate.sh` 新增 `-Concurrent` / `--concurrent`、`-MaxParallel` / `--max-parallel`（`1..=8`）、`-Resume` / `--resume`、`-BaseRef`、`-ExportPatchOnly`、`-ShareCargoTarget` 与 `-TaskReasoning` 支持，且默认 `$WebModel` 为空以免覆盖按难度/任务项选择的模型策略。
+
+### English Summary (0.7.0)
+
+- **Swarm Mode (up to 8 concurrent workers, default `1`)**:
+  - **Standalone incremental concurrency (`gemlatch delegate --concurrent`)**: lets host agents launch multiple independent background delegations in parallel and proceed immediately as each task finishes while siblings keep running (`--isolate` required for concurrent writes; incompatible with `--force`, `--continue`, and `--tab-url`).
+  - **Declarative DAG batch swarm (`gemlatch delegate-batch --max-parallel 1..=8`)**: Manifest v2 adds `depends_on`, `exclusive_group`, `access: "read_only" | "write"`, overlap preflight checks, pinned shared `base_head`, isolated worktrees with forced write-root containment (even under `--unrestricted-fs`), and read-only enforcement.
+  - **Single `/mcp/<key>` multi-task routing**: all MCP tool schemas accept optional `task_id` (mandatory in concurrent mode) to bind every call fail-closed to its per-task `AgentTools` context. Existing users should refresh/re-save their Custom App once in Gemini Web Developer Mode before using concurrent mode.
+  - **Cross-process CDP tab leasing & UI dispatch lock (`cdp_lease`)**: atomic per-target leases, automatic `/json/new` tab creation, serialized short foreground dispatch with stagger (`GEMLATCH_SWARM_STAGGER_MS`, default `2000ms`), and per-task sessions under `.mcp-trash/delegate-sessions/<task_id>.json`.
+  - **Checkpoints, resume & non-replay safety**: durable batch checkpoints under `.runtime/<port>/batches/<batch_id>.json` (external `<sha256>.manifest` with hash verification for >=64 KiB manifests), `--resume`, `gemlatch task batch-status [--summary]`, `gemlatch task batch-cancel`, immediate pause on rate limits (`15`) / human blocks (`4`), and `send_state_unknown` non-replay protection.
+- **Gemini Web `@mention` v2 hardening**: split prompt preparation/submission, stronger mention option & chip verification, sanitized diagnostics, `mention_chip` selector override, and `tests/gemini_mention_fixtures.js`.
+- **Windows Edge fallback & English entry URL**: `scripts/start-chrome.ps1` defaults to `https://gemini.google.com/app?hl=en` and falls back to Microsoft Edge with `gemlatch-edge-profile` when Chrome is absent.
+- **Dispatch script parity**: `examples/dispatch-delegate.ps1` and `.sh` support `--concurrent`, `--max-parallel 1..=8`, `--resume`, isolation flags, and `--task-reasoning` with empty default web model.
+
+## 0.6.8 (2026-12-15)
+
+- **Patch recovery / 补丁恢复** — Journal writes before replacement, preserve concurrent edits during recovery and report blocked or compensated operations as errors. / 逐文件记录写入进度，恢复时保留外部编辑，遇到冲突或已补偿时返回错误。
+- **Acceptance / 任务验收** — Deduplicate completion requests by task and attempt. After a fix, pass the returned `next_acceptance_attempt` as `acceptance_attempt`. / 按任务和轮次去重，修复后用返回的下一轮编号重新验收。取消旧任务只影响该任务。
+- **Delegation / 委派** — Verify the selected app, reconcile reports with final task state, archive older managed tasks and stop batches on rate limits. / 发送前确认应用，统一任务与报告终态，归档较早的托管任务，遇限流停止批次。
+- **Workspace / 工作区** — Reuse file reads within a request, show long-line matches and include committed and untracked changes in review decisions. / 同一请求复用文件读取结果，显示长行命中位置，审查时纳入已提交和未跟踪的改动。
+
+## 0.6.7 (2026-12-13)
+
+- **Task 模式推理强度选择 / Task-mode reasoning selection**: When Task mode is selected without a configured web model, choose `Hydrogen` / `Everyday help` or `Neon` / `Deeper analysis` from task text. Use `--task-reasoning auto`, `everyday`, or `deep` to choose or override the level. Delegate batches accept the same setting in defaults or individual tasks. / 选择 Task 模式且未配置网页模型时，根据任务文本自动选择 `Hydrogen` / `Everyday help` 或 `Neon` / `Deeper analysis`；可通过 `--task-reasoning auto`、`everyday` 或 `deep` 指定或覆盖档位。批处理支持全局默认值和单项设置。
+- **Fail-closed model selection / 模型选择失败即拒发**: Reasoning settings select and verify the requested Task mode model before prompt insertion. Automatic selection uses local text heuristics and may not match every task's needs; explicit levels override it. / 推理强度设置会在插入任务文本前选择并验证对应的 Task 模型。自动判断基于本地文本规则，复杂度判断可能不完全符合预期，可显式指定强度覆盖。
+
+## 0.6.6 (2026-12-12)
+
+- **Verified recovery artifacts / 恢复产物完整性**: Preserve complete text and binary patches in protected local storage, verify hashes, and replay against the recorded base before worktree cleanup. Failed, incomplete, or oversized exports retain the worktree and report its location. / 清理隔离工作树前保存完整文本与二进制补丁，校验哈希并对记录的基线重放；无法证明可恢复或导出超限时保留工作树并报告位置。
+- **Recoverable rollback / 可恢复回滚**: Preflight every target and backup, persist compensation and replacement progress, and recover after partial failure or process interruption. Pending restores block other mutations; retry the same snapshot ID to compensate, then explicitly retry to restore. / 全量预检目标与备份，持久化补偿副本和逐文件进度；未完成恢复阻止其他写入，同一快照首次重试完成补偿，再次显式重试执行回滚。
+- **Complete scoped delivery / 完整范围交付**: Squash the full result from the task base, including multiple task commits and pending changes, into the delivered commit. / 交付提交覆盖任务基线以来的完整结果，包括多次任务提交与尚未提交的改动，并检查任务范围。
+- **Task lifecycle / 任务生命周期**: Track worker identity, heartbeat, completed-tool progress, and acceptance independently; persist bounded recovery retries and expose failures through health/doctor. Workspace ownership is enforced across gateway instances; retained tasks remain readable through `wait` and support explicit recovery. / 分别追踪进程身份、心跳、工具进度与验收状态，恢复失败可诊断并限时重试；跨网关保护工作区所有权，保留工作树的终态任务仍可读取报告并显式恢复。
+- **Resource budgets / 资源预算**: Bound HTTP/CDP transport, queues, task stores, reports, and snapshot I/O. Oversized writes preserve previous valid records; storage admission limits preserve referenced recovery data. / 对传输、排队、持久化及快照读写设置预算，超限写入保留旧有效记录，容量门禁不删除仍被引用的恢复数据。
+- **Dependency security / 依赖安全**: Update `serde_json` for its advisory fix, replace unmaintained `chrono` with a compatible Jiff timestamp layer, update withdrawn dependencies, and add advisory/yank checks and JSON crash regressions. Source builds require Rust 1.96+. / 升级 JSON 安全修复，使用兼容历史时间戳的 Jiff 替换停止维护的 chrono，更新撤回版本并持续检查依赖；源码构建要求 Rust 1.96+。
+- **Release validation / 发行验证**: CI and release share quality gates for the same commit. Windows, Linux, and macOS release jobs require final-archive extraction and native smoke receipts before checksums, provenance, and publication. / CI 与发行复用同提交质量门禁，三平台最终归档须解压并在原生环境冒烟验证，之后才生成校验和、溯源证明并发布。
+- **Compatibility and setup / 兼容与设置**: Inherit the published v0.6.5 Chat/Task switching fix. The English README remains primary, with Chinese documentation alongside it; setup highlights an English (US) Gemini interface as the main prerequisite while explaining that account eligibility still affects availability. / 继承已发布 v0.6.5 的模式切换修复，保留英文主 README 与中文说明，突出 English (US) 界面前提及账号可用性条件。
+
+Real delegation with the released binary in a fresh Gemini session remains to be confirmed manually. / 发布二进制在新 Gemini 会话中的真实委派仍待人工确认。
+
+## 0.6.5 (2026-12-12)
+
+### 🐛 Gemini Task 模式自动切换修复
+
+- **统一模式控件发现与激活态识别**：模式探测和切换定位共用语义控件发现逻辑，支持按钮、ARIA button/tab/menuitem/option、可访问名称与显式 mode data 属性；激活态识别 `aria-pressed`、`aria-selected`、`aria-current` 和明确 class token，并排除导航、历史消息、隐藏及禁用控件。
+- **发送前确认切换状态**：切换目标优先取自输入区所属主区域；每轮重新发现控件，并在 CDP 点击或 DOM click 回退后重新探测。找不到或无法确认 Task 时仍以退出码 `13` 拒发。
+- **回归与说明**：新增基于真实 `/devmode` DOM 的脱敏 fixture、控件发现回归及有状态 CDP 委派测试，断言切换发生在插入任务文本之前；委派指南补充控件兼容范围和 `mode_button` 自定义选择器示例。
+- **线上验收状态**：源码与自动化回归通过；已检查专用 Chrome 的 `/devmode` 控件结构。已发布二进制在新会话中的真实 Chat→Task 委派仍待人工验收。
+
+## 0.6.4 (2026-12-11)
+
+### 🐛 Unix 进程组收尾清理兼容性修复（Issue [#9](https://github.com/DicSeek/gemlatch/issues/9)，PR [#10](https://github.com/DicSeek/gemlatch/pull/10)，感谢 [@iknow2do](https://github.com/iknow2do) 定位与反馈）
+
+- **Unix `TreeGuard::terminate()` 非致命错误处理**：先通过 `self.process_group.take()` 清理进程组状态，防止异常路径遗留状态并在 `Drop` 时重复 `kill`；将 `libc::EPERM` 与 `libc::ESRCH` 统一归类为可忽略的非致命信号错误（`is_ignorable_kill_errno`），修复 macOS 上 `scoped_exec` 启动 Chrome 等派生产物后在进程组收尾 `kill(-pgid, SIGKILL)` 阶段触发 `Operation not permitted (os error 1)` 的问题。
+- **进程结果保护与测试覆盖**：`run_with_capture()` 末尾的 `tree.terminate()` 改为 best-effort 清理（`let _ = tree.terminate();`），避免收尾清理失败吞掉子进程已取得的退出码与标准输出/错误；补充 Unix 平台 `kill_errno_classification` 与 `terminate_clears_process_group` 单元测试，Windows/Linux/macOS CI 全部通过。
+
+## 0.6.3 (2026-12-11)
+
+### 🔒 安全加固与 Windows 隔离工作树兼容性修复
+
+- **非隔离只读任务（`recon` / `review`）服务端强制门禁**：
+  - 将 `TaskBus::can_mutate_isolation` 统一收拢为 `TaskBus::check_mutation(isolation_branch)`，在 `AgentTools::check_mutation` 中对非隔离模式同样校验当前活跃委派任务模板；当 `recon` 或 `review` 任务处于未终态时，服务端直接拦截 `safe_patch`、`rollback_last`、`scoped_exec` 与 `shell_exec`，仅保留只读工具可用（无活跃委派任务或任务进入终态后恢复原有行为）。
+  - 在 `TaskBus::submit_task_at` 中禁止只读模板（`recon` / `review`）配置 `allowed_write_globs` 或 `forbidden_paths`，提前拦截矛盾的任务写入规则配置。
+- **Windows 运行时目录校验与隔离工作树缓存加固**：
+  - 在 `runtime_state::make_directory` 的 Windows 分支显式拦截 `FILE_ATTRIBUTE_REPARSE_POINT`（`0x0400`），同时在已逐级拒绝重解析点的前提下对规范路径比较忽略 ASCII 大小写差异，避免 NTFS 大小写保留特性误触发 `"runtime directory resolves through a link"`。
+  - `worktree::cache_dir` 支持 `GEMLATCH_WORKTREE_CACHE` 绝对路径环境变量覆盖，并将 `delegate_e2e` 的 `GatewayGuard` 测试夹具隔离到各自临时目录，避免测试污染宿主 `%LOCALAPPDATA%\gemlatch\worktrees`。
+- **验证与测试覆盖**：补强非隔离只读拦截全工具异步回归测试与 Windows Junction 拦截单测，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --locked`（241 项测试）全部通过。
+
+## 0.6.2 (2026-12-10)
+
+### 🐛 委派链路与 Gemini Web 前端兼容修复（Issue [#7](https://github.com/DicSeek/gemlatch/issues/7)，感谢 [@divingyu](https://github.com/divingyu) 详尽实测与绕过方案反馈）
+
+- **渲染安全的只读 Nonce 定界符**：`result_delimiters` 由 `<<<GL_RESULT_{nonce}>>>` / `<<<END_GL_RESULT_{nonce}>>>` 改为纯文本标记 `[[[GL_RESULT_{nonce}]]]` / `[[[END_GL_RESULT_{nonce}]]]`，避免被 Gemini Web 渲染/过滤管线当作 HTML 标签剥离为 `<<>>` 而导致 `--template recon` / `review` 与 `--cross-review` 失败（exit `7`）。
+- **只读分支 `GEMLATCH_DONE` 兜底与正文容器优选**：`watchdog_loop` 的 `read_only` 分支新增共享 `matching_sentinel` / `finish_with_sentinel` 兜底，在显式开启 `--allow-text-sentinel` 且 `task_id` 匹配时正常收口（未开启或 `task_id` 不匹配仍 fail-closed）；同时将 `DomSelectors::default().assistant_message` 中 `message-content` / `.model-response-text` 排在 `model-response` 之前，避免 Task 模式的 `Complete` / `Gemini said` 等外层 UI 文本污染正文与末尾 `?`/`？` 判定。
+- **`--web-model` 禁用项过滤与多候选依次回退**：`list_visible_model_option_states` 与 `locate_model_option_point` 过滤 `disabled`、`aria-disabled="true"` 及禁用子按钮，点击前执行 `scrollIntoView` 并等待菜单项透明度/坐标稳定后统一发送受信任 `Input.dispatchMouseEvent`；`ensure_web_model_candidates` 按优先级依次尝试所有匹配候选并在失败后清理菜单回退下一候选，仅在观测到菜单选项后回退认可已激活的低优先级候选，`ensure_web_model` 复用同一路径。
+- **冷启动 `interactive` 与 CDP 点击超时加固**：`prepare_and_send` 在 `readyState == "interactive"` 下即使携带 `--ui-mode` / `--web-model` 门禁也要求连续 2 次探针就绪；`CdpClient::mouse_click` 与 `click_point` 的 `Input.dispatchMouseEvent` 超时放宽至 `10s`，并对非变更型 `mouseMoved` 增加瞬时超时单次重试。
+- **验证与测试覆盖**：全量 `cargo test --locked` 增至 236 项并配合 18 项 DOM 探针固件测试，在真实 Chrome CDP 9222 上完成 `--template recon --ui-mode task --web-model "Carbon,Neon,Hydrogen"` 端到端实测通过。
 
 ## 0.6.1 (2026-12-10)
 

@@ -5,10 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, StatusCode, header::HOST, uri::Authority};
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use gemlatch::local_request::{RequestRole, VerifiedLocalRequest};
 use subtle::ConstantTimeEq;
 use tempfile::NamedTempFile;
 
@@ -112,24 +113,66 @@ pub(super) fn load_key(path: &Path, rotate: bool) -> AppResult<SecretKey> {
 #[derive(Clone)]
 pub(super) struct McpAuthState {
     pub(super) key: Arc<SecretKey>,
+    pub(super) lead_key: Option<Arc<SecretKey>>,
     pub(super) max_body_bytes: usize,
 }
 
 async fn authenticate_mcp_with_limit(
-    key: &SecretKey,
-    max_body_bytes: usize,
-    request: Request,
+    state: &McpAuthState,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let candidate = request.uri().path().strip_prefix("/mcp/").unwrap_or("");
-    if !key.matches(candidate) {
+    let path = request.uri().path().to_owned();
+    let (is_lead, candidate) = if path == "/mcp/lead" {
+        (true, bearer_token(request.headers()).map(str::to_owned))
+    } else if let Some(candidate) = path.strip_prefix("/mcp/lead/") {
+        (true, Some(candidate.to_owned()))
+    } else if path == "/mcp" {
+        (false, bearer_token(request.headers()).map(str::to_owned))
+    } else if let Some(candidate) = path.strip_prefix("/mcp/") {
+        (false, Some(candidate.to_owned()))
+    } else {
         return Err(StatusCode::NOT_FOUND);
+    };
+    let Some(candidate) = candidate else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if is_lead {
+        if !state
+            .lead_key
+            .as_deref()
+            .is_some_and(|lead| lead.matches(&candidate))
+        {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if let Some(version) = request.headers().get("mcp-protocol-version")
+            && !matches!(version.to_str(), Ok("2025-11-25" | "2025-03-26"))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        request.extensions_mut().insert(RequestRole::WebLead);
+    } else {
+        if !state.key.matches(&candidate) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if let Some(version) = request.headers().get("mcp-protocol-version")
+            && !matches!(version.to_str(), Ok("2025-11-25" | "2025-03-26"))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let verified_local = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback())
+            && local_headers(request.headers());
+        if verified_local {
+            request.extensions_mut().insert(VerifiedLocalRequest);
+            request.extensions_mut().insert(RequestRole::LocalHost);
+        } else {
+            request.extensions_mut().insert(RequestRole::Worker);
+        }
     }
-    if let Some(version) = request.headers().get("mcp-protocol-version")
-        && !matches!(version.to_str(), Ok("2025-11-25" | "2025-03-26"))
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let max_body_bytes = state.max_body_bytes;
     if matches!(
         *request.method(),
         axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
@@ -153,37 +196,30 @@ async fn authenticate_mcp_with_limit(
     Ok(next.run(request).await)
 }
 
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .trim();
+    let (scheme, token) = value.split_once(char::is_whitespace)?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && !token.chars().any(char::is_whitespace))
+    .then_some(token)
+}
+
 pub(super) async fn authenticate_mcp(
     State(auth): State<McpAuthState>,
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    authenticate_mcp_with_limit(&auth.key, auth.max_body_bytes, request, next).await
+    authenticate_mcp_with_limit(&auth, request, next).await
 }
 
 pub(super) fn local_headers(headers: &HeaderMap) -> bool {
-    // Presence is enough to reject, even when a header's value is empty.
-    if [
-        "cf-connecting-ip",
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-real-ip",
-        "true-client-ip",
-        "via",
-        "forwarded",
-        "origin",
-    ]
-    .iter()
-    .any(|name| headers.contains_key(*name))
-    {
-        return false;
-    }
-    // Also reject a public tunnel Host unless its proxy rewrites it locally.
-    headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<Authority>().ok())
-        .is_some_and(|authority| matches!(authority.host(), "127.0.0.1" | "localhost"))
+    gemlatch::local_request::local_headers(headers)
 }
 
 pub(super) async fn local_only(request: Request, next: Next) -> Result<Response, StatusCode> {
@@ -195,4 +231,34 @@ pub(super) async fn local_only(request: Request, next: Next) -> Result<Response,
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(request).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn bearer_parser_accepts_case_insensitive_scheme_and_rejects_ambiguity() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("bEaReR token-value"),
+        );
+        assert_eq!(bearer_token(&headers), Some("token-value"));
+        for invalid in [
+            "token-value",
+            "Bearer",
+            "Bearer a b",
+            "Basic abc",
+            "Bearer ",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                HeaderValue::from_str(invalid).unwrap(),
+            );
+            assert_eq!(bearer_token(&headers), None, "{invalid}");
+        }
+    }
 }

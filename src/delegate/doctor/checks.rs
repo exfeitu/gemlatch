@@ -4,6 +4,7 @@ use crate::gemini_dom::PageProbe;
 
 use super::{
     CdpProbeResult, DoctorCheck, DoctorCheckStatus, DoctorOptions, DoctorReport, HealthResponse,
+    WebLeadProbe,
 };
 use DoctorCheckStatus::{Fail, Pass, Skip, Warn};
 
@@ -26,15 +27,37 @@ pub(super) fn build_doctor_report(
     opts: &DoctorOptions,
     health_res: Result<HealthResponse, String>,
     tunnel_res: Option<TunnelProbe>,
+    web_lead_res: Option<WebLeadProbe>,
     cdp_res: Option<Result<CdpProbeResult, String>>,
 ) -> DoctorReport {
     let gateway = gateway_check(opts.port, &health_res);
-    let delegate = delegate_mode_check(
-        opts.skip_cdp,
-        gateway.status == Pass,
-        health_res.as_ref().ok(),
-    );
-    let mut checks = vec![gateway, tunnel_check(tunnel_res.as_ref()), delegate];
+    let gateway_ok = gateway.status == Pass;
+    let delegate = delegate_mode_check(opts.skip_cdp, gateway_ok, health_res.as_ref().ok());
+    let web_lead = web_lead_check(gateway_ok, health_res.as_ref().ok(), web_lead_res.as_ref());
+    let mut checks = vec![
+        gateway,
+        tunnel_check(tunnel_res.as_ref()),
+        delegate,
+        web_lead,
+    ];
+    if let Ok(health) = &health_res {
+        let pending = health.snapshot_recovery.as_ref().is_some_and(|v| {
+            v.get("error").is_some()
+                || v.get("pending")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+        });
+        if pending
+            || health
+                .managed_recovery
+                .as_ref()
+                .is_some_and(|v| !v.is_null())
+            || health.lease_error.is_some()
+        {
+            checks.push(check("recovery", Fail, format!("managed={:?}; snapshots={:?}; lease={:?}", health.managed_recovery, health.snapshot_recovery, health.lease_error),
+                Some("Inspect /health recovery records. Retry rollback_last with the recorded snapshot ID; for retained worktrees preserve the raw artifacts and stop the identified worker before retrying recovery.".into())));
+        }
+    }
     append_cdp_checks(&mut checks, opts, cdp_res.as_ref());
     let ok = !checks.iter().any(|c| c.status == Fail);
     let next_steps = checks
@@ -50,6 +73,7 @@ pub(super) fn build_doctor_report(
         skip_cdp: opts.skip_cdp,
         gateway: health_res.ok(),
         tunnel: tunnel_res,
+        web_lead: web_lead_res,
         cdp: cdp_res.and_then(Result::ok),
         checks,
         next_steps,
@@ -157,9 +181,94 @@ fn delegate_mode_check(
     }
 }
 
+fn web_lead_check(
+    gateway_ok: bool,
+    health: Option<&HealthResponse>,
+    probe: Option<&WebLeadProbe>,
+) -> DoctorCheck {
+    if !gateway_ok {
+        return check(
+            "web_lead",
+            Skip,
+            "Skipped because the gateway is unavailable.",
+            None,
+        );
+    }
+
+    if health.and_then(|h| h.web_lead) != Some(true) {
+        if let Some(code) = probe.and_then(|p| p.invalid_key_status)
+            && code != 404
+        {
+            return check(
+                "web_lead",
+                Fail,
+                format!(
+                    "Disabled /mcp/lead/* endpoint returned unexpected HTTP {code} instead of 404."
+                ),
+                Some("Ensure Web Lead Mode is disabled or restart the gateway with the expected configuration.".into()),
+            );
+        }
+        return check(
+            "web_lead",
+            Skip,
+            "Web Lead Mode disabled (safe-by-default; /mcp/lead/* returns 404).",
+            None,
+        );
+    }
+
+    let workers = health
+        .and_then(|h| h.max_global_workers)
+        .or_else(|| probe.and_then(|p| p.max_global_workers))
+        .map_or_else(|| "unknown".to_owned(), |w| w.to_string());
+
+    if probe.and_then(|p| p.keys_distinct) == Some(false) {
+        check(
+            "web_lead",
+            Fail,
+            "lead.key matches secret.key; dual-key isolation is broken.",
+            Some("Rotate the Web Lead key with `--rotate-lead-key` or `scripts/rotate-key.ps1 -RotateLeadKey`.".into()),
+        )
+    } else if let Some(code) = probe
+        .and_then(|p| p.invalid_key_status)
+        .filter(|&c| c != 404)
+    {
+        check(
+            "web_lead",
+            Fail,
+            format!("Unauthenticated /mcp/lead/* returned unexpected HTTP {code} instead of 404."),
+            Some("Verify the Web Lead route rejects unknown keys with HTTP 404.".into()),
+        )
+    } else if probe.and_then(|p| p.auth_initialize_ok) == Some(false) {
+        check(
+            "web_lead",
+            Fail,
+            "Authenticated Web Lead MCP initialize probe failed on /mcp/lead/<redacted>.",
+            Some("Confirm local lead.key matches the running gateway's active Web Lead key and restart if rotated.".into()),
+        )
+    } else if probe.is_some_and(|p| !p.lead_key_present) {
+        check(
+            "web_lead",
+            Warn,
+            format!(
+                "Web Lead Mode is enabled on the gateway (max_global_workers={workers}), but local lead.key was not found in cwd/exe directory to verify key isolation."
+            ),
+            Some("Run `gemlatch doctor` from the gateway workspace or ensure `.runtime/lead.key` exists locally.".into()),
+        )
+    } else {
+        check(
+            "web_lead",
+            Pass,
+            format!(
+                "Web Lead Mode enabled (max_global_workers={workers}), /mcp/lead/* rejects invalid keys with 404, lead.key is distinct from secret.key, and MCP initialize succeeded."
+            ),
+            None,
+        )
+    }
+}
+
 fn cdp_launch_hint(cdp_port: u16) -> String {
     format!(
-        "On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort {cdp_port}. Chrome 136+ requires a dedicated --user-data-dir. Manual PowerShell launch: \
+        "On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort {cdp_port}. It auto-detects Chrome and falls back to Microsoft Edge (msedge.exe) on Windows. Chrome 136+ / Edge requires a dedicated --user-data-dir. Manual PowerShell launch: \
 $chrome = @(\"$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe\", \"${{env:ProgramFiles(x86)}}\\Google\\Chrome\\Application\\chrome.exe\", \"$env:LOCALAPPDATA\\Google\\Chrome\\Application\\chrome.exe\") | Where-Object {{ Test-Path $_ }} | Select-Object -First 1; & $chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$env:LOCALAPPDATA\\gemlatch-chrome-profile\" (macOS: open -na \"Google Chrome\" --args --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.gemlatch-chrome-profile\"; Linux: google-chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.gemlatch-chrome-profile\")"
     )
 }
@@ -391,10 +500,15 @@ mod tests {
 
     fn healthy_gateway(delegate: bool) -> Result<HealthResponse, String> {
         Ok(HealthResponse {
+            managed_recovery: None,
+            snapshot_recovery: None,
+            lease_error: None,
             status: "ok".into(),
             version: Some("0.5.1".into()),
             tools: Some(10),
             delegate: Some(delegate),
+            web_lead: None,
+            max_global_workers: None,
             redaction: None,
             root: Some("D:\\repo".into()),
             fs_mode: Some("sandbox".into()),
@@ -428,8 +542,26 @@ mod tests {
     }
 
     #[test]
+    fn recovery_records_fail_doctor_even_if_gateway_is_healthy() {
+        for snapshot in [
+            serde_json::json!({"pending": [{"snapshot_id": "20260101_000000_000"}]}),
+            serde_json::json!({"error": "journal unreadable"}),
+        ] {
+            let mut health = healthy_gateway(false).unwrap();
+            health.snapshot_recovery = Some(snapshot);
+            let report = build_doctor_report(&options(true), Ok(health), None, None, None);
+            assert!(!report.ok);
+            assert_eq!(named_check(&report, "gateway").status, Pass);
+            assert_eq!(named_check(&report, "recovery").status, Fail);
+        }
+        let mut health = healthy_gateway(false).unwrap();
+        health.snapshot_recovery = Some(serde_json::json!({"pending": []}));
+        assert!(build_doctor_report(&options(true), Ok(health), None, None, None).ok);
+    }
+
+    #[test]
     fn tunnel_absence_warns_without_failing_even_when_cdp_is_skipped() {
-        let report = build_doctor_report(&options(true), healthy_gateway(false), None, None);
+        let report = build_doctor_report(&options(true), healthy_gateway(false), None, None, None);
         assert!(report.ok);
         assert_eq!(named_check(&report, "gateway").status, Pass);
         let tunnel = named_check(&report, "tunnel");
@@ -459,8 +591,13 @@ mod tests {
             public_origin: Some("https://test.ngrok-free.app".into()),
             source: Some("ngrok_api".into()),
         };
-        let report =
-            build_doctor_report(&options(true), healthy_gateway(false), Some(tunnel), None);
+        let report = build_doctor_report(
+            &options(true),
+            healthy_gateway(false),
+            Some(tunnel),
+            None,
+            None,
+        );
         assert!(report.ok);
         let check = named_check(&report, "tunnel");
         assert_eq!(check.status, Pass);
@@ -490,6 +627,7 @@ mod tests {
             let report = build_doctor_report(
                 &options(false),
                 healthy_gateway(true),
+                None,
                 None,
                 Some(Ok(ready_cdp(lang))),
             );
@@ -524,6 +662,7 @@ mod tests {
             &options(false),
             healthy_gateway(true),
             None,
+            None,
             Some(Ok(unreachable)),
         );
         assert!(!report.ok);
@@ -532,6 +671,8 @@ mod tests {
         assert_eq!(connection.status, Fail);
         let hint = connection.hint.as_deref().unwrap();
         assert!(hint.starts_with("On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort 9222."));
+        assert!(hint.contains("Microsoft Edge"));
+        assert!(hint.contains("msedge.exe"));
         assert!(hint.contains("--remote-debugging-port=9222"));
         assert!(hint.contains("--user-data-dir"));
         assert!(hint.contains("open -na \"Google Chrome\""));
@@ -544,10 +685,178 @@ mod tests {
         dom_error.probe = None;
         dom_error.error = Some("DOM error".into());
         for cdp in [Ok(tab_missing), Ok(dom_error), Err("CDP error".into())] {
-            let report =
-                build_doctor_report(&options(false), healthy_gateway(true), None, Some(cdp));
+            let report = build_doctor_report(
+                &options(false),
+                healthy_gateway(true),
+                None,
+                None,
+                Some(cdp),
+            );
             assert!(!report.ok);
             assert_eq!(named_check(&report, "gemini_language").status, Skip);
         }
+    }
+
+    fn web_lead_gateway(
+        enabled: bool,
+        max_workers: Option<usize>,
+    ) -> Result<HealthResponse, String> {
+        let mut health = healthy_gateway(true).unwrap();
+        health.web_lead = Some(enabled);
+        health.max_global_workers = max_workers;
+        Ok(health)
+    }
+
+    #[test]
+    fn web_lead_default_off_skips_without_failing() {
+        let probe = WebLeadProbe {
+            enabled: false,
+            max_global_workers: Some(4),
+            invalid_key_status: Some(404),
+            auth_initialize_ok: None,
+            secret_key_present: true,
+            lead_key_present: false,
+            keys_distinct: None,
+            detail: None,
+        };
+        let report = build_doctor_report(
+            &options(true),
+            web_lead_gateway(false, Some(4)),
+            None,
+            Some(probe),
+            None,
+        );
+        assert!(report.ok);
+        let wl = named_check(&report, "web_lead");
+        assert_eq!(wl.status, Skip);
+        assert!(wl.detail.contains("404"));
+    }
+
+    #[test]
+    fn web_lead_default_off_with_non_404_fails() {
+        let probe = WebLeadProbe {
+            enabled: false,
+            max_global_workers: None,
+            invalid_key_status: Some(200),
+            auth_initialize_ok: None,
+            secret_key_present: true,
+            lead_key_present: false,
+            keys_distinct: None,
+            detail: None,
+        };
+        let report = build_doctor_report(
+            &options(true),
+            web_lead_gateway(false, None),
+            None,
+            Some(probe),
+            None,
+        );
+        assert!(!report.ok);
+        let wl = named_check(&report, "web_lead");
+        assert_eq!(wl.status, Fail);
+        assert!(wl.detail.contains("200"));
+    }
+
+    #[test]
+    fn web_lead_enabled_passes_when_isolated_and_initialized() {
+        let probe = WebLeadProbe {
+            enabled: true,
+            max_global_workers: Some(6),
+            invalid_key_status: Some(404),
+            auth_initialize_ok: Some(true),
+            secret_key_present: true,
+            lead_key_present: true,
+            keys_distinct: Some(true),
+            detail: None,
+        };
+        let report = build_doctor_report(
+            &options(true),
+            web_lead_gateway(true, Some(6)),
+            None,
+            Some(probe),
+            None,
+        );
+        assert!(report.ok);
+        let wl = named_check(&report, "web_lead");
+        assert_eq!(wl.status, Pass);
+        assert!(wl.detail.contains("max_global_workers=6"));
+        assert!(wl.detail.contains("404"));
+    }
+
+    #[test]
+    fn web_lead_enabled_with_key_reuse_fails_with_rotation_hint() {
+        let probe = WebLeadProbe {
+            enabled: true,
+            max_global_workers: Some(4),
+            invalid_key_status: Some(404),
+            auth_initialize_ok: None,
+            secret_key_present: true,
+            lead_key_present: true,
+            keys_distinct: Some(false),
+            detail: None,
+        };
+        let report = build_doctor_report(
+            &options(true),
+            web_lead_gateway(true, Some(4)),
+            None,
+            Some(probe),
+            None,
+        );
+        assert!(!report.ok);
+        let wl = named_check(&report, "web_lead");
+        assert_eq!(wl.status, Fail);
+        let hint = wl.hint.as_deref().unwrap();
+        assert!(hint.contains("--rotate-lead-key"));
+        assert!(hint.contains("scripts/rotate-key.ps1 -RotateLeadKey"));
+    }
+
+    #[test]
+    fn web_lead_enabled_with_failed_auth_initialize_fails() {
+        let probe = WebLeadProbe {
+            enabled: true,
+            max_global_workers: Some(4),
+            invalid_key_status: Some(404),
+            auth_initialize_ok: Some(false),
+            secret_key_present: true,
+            lead_key_present: true,
+            keys_distinct: Some(true),
+            detail: None,
+        };
+        let report = build_doctor_report(
+            &options(true),
+            web_lead_gateway(true, Some(4)),
+            None,
+            Some(probe),
+            None,
+        );
+        assert!(!report.ok);
+        let wl = named_check(&report, "web_lead");
+        assert_eq!(wl.status, Fail);
+        assert!(wl.detail.contains("<redacted>"));
+    }
+
+    #[test]
+    fn web_lead_enabled_with_missing_local_key_warns_non_fatally() {
+        let probe = WebLeadProbe {
+            enabled: true,
+            max_global_workers: Some(8),
+            invalid_key_status: Some(404),
+            auth_initialize_ok: None,
+            secret_key_present: true,
+            lead_key_present: false,
+            keys_distinct: None,
+            detail: None,
+        };
+        let report = build_doctor_report(
+            &options(true),
+            web_lead_gateway(true, Some(8)),
+            None,
+            Some(probe),
+            None,
+        );
+        assert!(report.ok);
+        let wl = named_check(&report, "web_lead");
+        assert_eq!(wl.status, Warn);
+        assert!(wl.detail.contains("max_global_workers=8"));
     }
 }

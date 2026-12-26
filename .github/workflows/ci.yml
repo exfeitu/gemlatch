@@ -2,63 +2,37 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'integrate/**']
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  test:
-    name: cargo test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-26-intel]
+  quality:
+    uses: ./.github/workflows/quality.yml
+
+  windows-candidate:
+    if: startsWith(github.ref, 'refs/heads/integrate/')
+    runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check the Windows tray with offline fixtures
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: .\scripts\tray\test-tray.ps1
-
-      - name: Run tests
-        run: cargo test --locked
-
-      - name: Check Apple Silicon target
-        if: runner.os == 'macOS'
-        run: |
-          rustup target add aarch64-apple-darwin
-          cargo check --locked --target aarch64-apple-darwin
-
-  lint:
-    name: fmt & clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: rustfmt, clippy
-
-      - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+          toolchain: stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - run: cargo build --release --locked
+      - name: Verify portable Windows candidate
+        shell: bash
+        run: |
+          TAG="v${GITHUB_REF_NAME#integrate/}"
+          python scripts/release_archive.py --platform windows-x86_64 --binary target/release/gemlatch.exe --tag "$TAG"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-candidate
+          path: dist/*
+          if-no-files-found: error

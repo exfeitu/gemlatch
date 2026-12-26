@@ -55,9 +55,9 @@ fn tool_manifest_is_safe_by_default_eight_tools() {
     let (_temp, tools) = workspace();
     assert!(!tools.allow_shell_exec());
     let definitions = tool_definitions(false);
-    assert_eq!(definitions.len(), 8);
+    assert_eq!(definitions.len(), 9);
     assert!(definitions.iter().all(|tool| tool.name != "shell_exec"));
-    assert_eq!(tool_definitions(true).len(), 9);
+    assert_eq!(tool_definitions(true).len(), 10);
     assert!(
         tool_definitions(true)
             .iter()
@@ -91,7 +91,7 @@ async fn shell_exec_opted_in_via_allowlist_config() {
     fs::write(&allowlist, source).unwrap();
     let tools = AgentTools::new(temp.path(), allowlist).unwrap();
     assert!(tools.allow_shell_exec());
-    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 9);
+    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 10);
 }
 
 fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
@@ -193,7 +193,7 @@ async fn snapshot_appends_real_readonly_git_status_and_diff_stat() {
     let (temp, tools) = workspace();
     fs::write(temp.path().join("tracked.rs"), "old\n").unwrap();
     assert!(
-        Command::new("git")
+        gemlatch::process::background_git()
             .args(["init", "-q"])
             .current_dir(temp.path())
             .status()
@@ -201,7 +201,7 @@ async fn snapshot_appends_real_readonly_git_status_and_diff_stat() {
             .success()
     );
     assert!(
-        Command::new("git")
+        gemlatch::process::background_git()
             .args(["add", "tracked.rs"])
             .current_dir(temp.path())
             .status()
@@ -359,6 +359,48 @@ fn search_limits_hits_and_truncates_each_line_to_200_unicode_characters() {
 }
 
 #[test]
+fn long_search_hit_and_overlapping_reverse_slices_preserve_unicode_positions() {
+    let (temp, tools) = workspace();
+    fs::write(
+        temp.path().join("text.txt"),
+        format!("one\r\ntwo\r\nthree\r\n{}needle\n", "中".repeat(500)),
+    )
+    .unwrap();
+    let result = tools.code_search(search_args("needle"));
+    assert!(
+        result.contains("[col 501]") && result.contains("needle"),
+        "{result}"
+    );
+    let items = [(2, 3), (1, 2), (2, 3)]
+        .into_iter()
+        .map(|(start, end)| ReadItem {
+            path: "text.txt".into(),
+            start_line: Some(start),
+            end_line: Some(end),
+        })
+        .collect();
+    let result = tools.batch_read(BatchReadArgs { items });
+    let lines: Vec<_> = result.lines().filter(|s| s.starts_with('L')).collect();
+    assert_eq!(
+        lines,
+        [
+            "L2: two",
+            "L3: three",
+            "L1: one",
+            "L2: two",
+            "L2: two",
+            "L3: three"
+        ]
+    );
+    let hashes: Vec<_> = result
+        .lines()
+        .filter_map(|s| s.split_once("sha256:").map(|(_, hash)| hash))
+        .collect();
+    assert_eq!(hashes.len(), 3);
+    assert!(hashes.iter().all(|hash| *hash == hashes[0]));
+}
+
+#[test]
 fn batch_read_slices_one_based_lines_and_caps_multibyte_output_at_96kib() {
     let (temp, tools) = workspace();
     fs::write(
@@ -385,8 +427,8 @@ fn batch_read_slices_one_based_lines_and_caps_multibyte_output_at_96kib() {
     });
     assert!(result.len() <= TOOL_RESPONSE_BYTES);
     assert!(result.is_char_boundary(result.len()));
-    assert!(result.contains("BATCH_READ_TRUNCATION"));
-    assert!(result.contains("\"remaining_start_line\":1"));
+    assert!(result.starts_with("[ERROR]"));
+    assert!(result.contains("large.txt line 1 requires at least"));
     let too_many = (0..9)
         .map(|_| ReadItem {
             path: "资料.txt".into(),
@@ -561,7 +603,7 @@ async fn verify_failure_is_returned_and_ledgered_without_silent_rollback() {
 async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
     let (temp, tools) = workspace();
     assert!(
-        Command::new("git")
+        gemlatch::process::background_git()
             .args(["init", "-q"])
             .current_dir(temp.path())
             .status()
@@ -572,7 +614,7 @@ async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
     let original = "DUP\r\nDUP\r\nUNIQUE\r\n";
     let file = temp.path().join("dup_fixture.txt");
     fs::write(&file, original).unwrap();
-    let before = Command::new("git")
+    let before = gemlatch::process::background_git()
         .args(["status", "--short"])
         .current_dir(temp.path())
         .output()
@@ -634,7 +676,7 @@ async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
         .await;
     assert!(restored.starts_with("[RESTORED] "), "{restored}");
     assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
-    let after = Command::new("git")
+    let after = gemlatch::process::background_git()
         .args(["status", "--short"])
         .current_dir(temp.path())
         .output()
@@ -913,7 +955,7 @@ fn binary_startup_fails_closed_for_missing_malformed_or_in_root_allowlist() {
 async fn nested_git_workspace_does_not_leak_sibling_status() {
     let repo = tempdir().unwrap();
     assert!(
-        Command::new("git")
+        gemlatch::process::background_git()
             .args(["init", "-q"])
             .current_dir(repo.path())
             .status()
@@ -1112,8 +1154,24 @@ async fn safe_patch_creates_nested_and_empty_files_with_verify_and_rollback() {
             .join(format!(".mcp-trash/{snapshot_id}/manifest.json")),
     )
     .unwrap();
-    assert!(manifest.contains("\"existed\": false"), "{manifest}");
-    assert!(manifest.contains("\"existed\": true"), "{manifest}");
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let files = manifest["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{manifest}");
+    for (relative_path, existed) in [
+        ("src/nested/extra.rs", false),
+        ("docs/empty/placeholder.txt", false),
+        ("src/lib.rs", true),
+    ] {
+        let entry = files
+            .iter()
+            .find(|entry| {
+                entry["original_relative_path"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path) == Path::new(relative_path))
+            })
+            .unwrap_or_else(|| panic!("missing {relative_path} in {manifest}"));
+        assert_eq!(entry["existed"].as_bool(), Some(existed), "{entry}");
+    }
 
     let restored = tools.rollback_last(RollbackLastArgs::default()).await;
     assert!(

@@ -18,3 +18,11 @@ scripts/tray/icon-check.txt
 scripts/tray/last-error.txt
 scripts/tray/tray-log.txt
 scripts/tray/*.old
+__pycache__/
+*.pyc
+/dist/
+
+/ngrok-local.yml
+/backups/
+/packages/
+/current-lead-mcp-url.txt

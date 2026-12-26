@@ -1,15 +1,17 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
 use gemlatch::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
-    run_delegate, run_delegate_batch, run_delegate_worker, run_doctor, run_probe_cdp,
-    run_task_cancel, run_task_status, run_task_submit, run_wait, run_workspace_get,
-    run_workspace_set,
+    run_batch_cancel, run_batch_status, run_delegate, run_delegate_batch, run_delegate_worker,
+    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
+    run_workspace_get, run_workspace_set,
 };
+use gemlatch::exec::AllowlistExecutor;
 use gemlatch::guard::ExecutionGuard;
 use gemlatch::install_rule::{InstallRuleOptions, run_install_rule};
 use gemlatch::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
@@ -35,7 +37,57 @@ type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const KEY_LENGTH: usize = 43;
 const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+fn normalize_key_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
+        }
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    });
+    gemlatch::sandbox::strip_verbatim_prefix(&resolved)
+}
+
+fn same_key_path(a: &Path, b: &Path) -> bool {
+    let a = normalize_key_path(a);
+    let b = normalize_key_path(b);
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn ensure_path_outside_root(root: &Path, target: &Path) -> AppResult<()> {
+    if target.exists() {
+        AllowlistExecutor::ensure_outside_root(root, target)?;
+        return Ok(());
+    }
+    for ancestor in target.ancestors().skip(1) {
+        if ancestor.exists() {
+            AllowlistExecutor::ensure_outside_root(root, ancestor)?;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> AppResult<()> {
+    if !(1..=gemlatch::task_bus::MAX_CONCURRENT_TASKS).contains(&cli.max_global_workers) {
+        return Err(io::Error::other(format!(
+            "--max-global-workers must be between 1 and {}",
+            gemlatch::task_bus::MAX_CONCURRENT_TASKS
+        ))
+        .into());
+    }
+    if cli.enable_web_lead && !cli.enable_delegate {
+        return Err(io::Error::other("--enable-web-lead requires --enable-delegate").into());
+    }
     let root = match cli.root {
         Some(path) => {
             if path.as_os_str().is_empty() || !path.is_dir() {
@@ -65,16 +117,32 @@ async fn run(cli: Cli) -> AppResult<()> {
         Some(path) => path,
         None => exe_dir.join("secret.key"),
     })?;
+    let lead_key_file = std::path::absolute(match cli.lead_key_file {
+        Some(path) => path,
+        None => key_file.parent().unwrap_or(&exe_dir).join("lead.key"),
+    })?;
+    if cli.enable_web_lead || cli.rotate_lead_key {
+        if same_key_path(&lead_key_file, &key_file) {
+            return Err(io::Error::other(
+                "--lead-key-file must not point to the same path as --key-file",
+            )
+            .into());
+        }
+        if !cli.unrestricted_fs {
+            ensure_path_outside_root(&root, &lead_key_file)?;
+        }
+    }
     let cli_read_roots = cli
         .read_roots
         .iter()
         .map(|raw| parse_read_root_arg(raw))
         .collect::<Result<Vec<_>, _>>()
         .map_err(io::Error::other)?;
-    let mut protected_paths = vec![allowlist.clone(), key_file.clone()];
-    for base in [&allowlist, &key_file] {
+    let mut protected_paths = vec![allowlist.clone(), key_file.clone(), lead_key_file.clone()];
+    for base in [&allowlist, &key_file, &lead_key_file] {
         if let Some(parent) = base.parent() {
             protected_paths.push(parent.join("current-mcp-url.txt"));
+            protected_paths.push(parent.join("current-lead-mcp-url.txt"));
             protected_paths.push(parent.join(".runtime"));
         }
     }
@@ -103,7 +171,31 @@ async fn run(cli: Cli) -> AppResult<()> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
     let address = listener.local_addr()?;
     let key = load_key(&key_file, cli.rotate_key)?;
-    let tools = tools.with_redaction(cli.no_redact, Some(key.as_str()))?;
+    let mut redaction_keys = vec![key.as_str().to_owned()];
+    let lead_key = if cli.enable_web_lead {
+        let lead = load_key(&lead_key_file, cli.rotate_lead_key)?;
+        if lead.matches(key.as_str()) {
+            return Err(
+                io::Error::other("lead.key must not have the same value as secret.key").into(),
+            );
+        }
+        redaction_keys.push(lead.as_str().to_owned());
+        Some(lead)
+    } else if cli.rotate_lead_key {
+        let rotated = load_key(&lead_key_file, true)?;
+        if rotated.matches(key.as_str()) {
+            return Err(io::Error::other(
+                "rotated lead.key must not have the same value as secret.key",
+            )
+            .into());
+        }
+        redaction_keys.push(rotated.as_str().to_owned());
+        None
+    } else {
+        None
+    };
+    let redaction_refs: Vec<&str> = redaction_keys.iter().map(String::as_str).collect();
+    let tools = tools.with_redaction_secrets(cli.no_redact, &redaction_refs)?;
     let runtime = if enable_delegate {
         let parent = allowlist.parent().expect("absolute allowlist path");
         Some(Arc::new(gemlatch::runtime_state::RuntimeState::open(
@@ -121,26 +213,47 @@ async fn run(cli: Cli) -> AppResult<()> {
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
     let shared_tools = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let task_tools = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    let workspace_lock = gemlatch::runtime_state::WorkspaceLock::acquire(
+        shared_tools.read().expect("tools").root(),
+    )?;
     let manager = Arc::new(WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::from([(
+            shared_tools.read().expect("tools").root().to_path_buf(),
+            workspace_lock,
+        )])),
         current: shared_tools.clone(),
+        task_tools: task_tools.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
+        lead_key_file_path: lead_key_file,
         allow_shell_exec,
         enable_delegate,
+        enable_web_lead: cli.enable_web_lead,
+        max_global_workers: cli.max_global_workers,
         allow_read_image,
         unrestricted_fs,
         protected_paths,
         cli_read_roots,
         allow_broad_read_root: cli.allow_broad_read_root,
         no_redact: cli.no_redact,
-        redaction_key: Some(key.as_str().to_owned()),
+        redaction_keys,
         runtime,
     });
-    let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
+    let server =
+        McpServer::from_shared_with_registry(shared_tools, task_tools, guard.clone(), tool_options)
+            .with_local_port(address.port());
     manager.resume_managed_workspace().await?;
     manager.monitor_managed_tasks(guard.clone(), shutdown.clone());
-    let router = app(server, manager, key, address.port(), shutdown.clone());
+    let router = app(
+        server,
+        manager,
+        key,
+        lead_key,
+        address.port(),
+        shutdown.clone(),
+    );
     if unrestricted_fs {
         eprintln!(
             "WARNING: gemlatch --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
@@ -195,7 +308,7 @@ async fn main() {
             std::process::exit(run_wait(port, &task_id, timeout, format).await);
         }
         Some(Commands::DelegateWorker { task_id }) => {
-            std::process::exit(run_delegate_worker(&task_id).await)
+            std::process::exit(Box::pin(run_delegate_worker(&task_id)).await)
         }
         Some(Commands::Delegate(args)) => {
             let args = *args;
@@ -209,7 +322,12 @@ async fn main() {
                     let err = DelegateError::new(DelegateErrorKind::LocalError, error.to_string());
                     eprintln!("gemlatch delegate: {}", err.message);
                     if format == OutputFormat::Json {
-                        println!("{}", emit_error_json(&err));
+                        let detail = emit_error_json(&err);
+                        if detail.len() < args.max_stdout_bytes {
+                            println!("{detail}");
+                        } else if args.max_stdout_bytes >= 40 {
+                            println!("{{\"exit_code\":1,\"truncated\":true}}");
+                        }
                     }
                     std::process::exit(1);
                 }
@@ -222,12 +340,11 @@ async fn main() {
                 .or_else(|| std::env::var("GEMLATCH_UI_MODE").ok())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
-            let web_model_candidates = if !args.web_models.is_empty() {
-                parse_web_model_candidates(&args.web_models)
-            } else if let Ok(env_val) = std::env::var("GEMLATCH_WEB_MODEL") {
-                parse_web_model_candidates(&[env_val])
+            let web_model_candidates = parse_web_model_candidates(&args.web_models);
+            let ui_mode = if args.task_reasoning.is_some() {
+                Some("task".to_owned())
             } else {
-                Vec::new()
+                ui_mode
             };
             let review_model_candidates = parse_web_model_candidates(&args.review_models);
             if args.isolate {
@@ -253,7 +370,15 @@ async fn main() {
                     worker_pid: (!args.detach).then(std::process::id),
                 }
             });
-            let code = run_delegate(DelegateOptions {
+            let launch_stagger_ms = if args.concurrent {
+                std::env::var("GEMLATCH_SWARM_STAGGER_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2000)
+            } else {
+                0
+            };
+            let code = Box::pin(run_delegate(DelegateOptions {
                 prompt,
                 constraints: args.constraints,
                 acceptance_criteria: args.acceptance_criteria,
@@ -263,6 +388,7 @@ async fn main() {
                 max_acceptance_retries: args.max_acceptance_retries,
                 template: args.template,
                 context_files: args.context_files,
+                auto_context: false,
                 attachments: args.attachments,
                 attach_any: args.attach_any,
                 review_feedback: args.review_feedback,
@@ -270,8 +396,11 @@ async fn main() {
                 cdp_port: args.cdp_port,
                 mention,
                 ui_mode,
+                model_source: None,
+                task_reasoning: args.task_reasoning,
                 web_model_candidates,
-                continue_chat: args.continue_chat,
+                continue_chat: args.continue_chat || args.tab_url.is_some(),
+                tab_url: args.tab_url,
                 force: args.force,
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
@@ -294,7 +423,13 @@ async fn main() {
                 allowed_write_globs: args.allowed_write_globs,
                 forbidden_paths: args.forbidden_paths,
                 lease_owner: None,
-            })
+                allow_concurrent: args.concurrent,
+                require_task_id: args.concurrent,
+                base_head: None,
+                launch_stagger_ms,
+                cancel_token: None,
+                dispatch_paused: None,
+            }))
             .await;
             std::process::exit(code);
         }
@@ -306,31 +441,26 @@ async fn main() {
             let mention = args
                 .mention
                 .or_else(|| std::env::var("GEMLATCH_MENTION").ok());
-            let ui_mode = args
-                .ui_mode
-                .or_else(|| std::env::var("GEMLATCH_UI_MODE").ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            let web_model_candidates = if !args.web_models.is_empty() {
-                parse_web_model_candidates(&args.web_models)
-            } else if let Ok(env_val) = std::env::var("GEMLATCH_WEB_MODEL") {
-                parse_web_model_candidates(&[env_val])
-            } else {
-                Vec::new()
-            };
-            let code = run_delegate_batch(BatchCliOptions {
+            let web_model_candidates = parse_web_model_candidates(&args.web_models);
+            let code = Box::pin(run_delegate_batch(BatchCliOptions {
                 batch_file: args.batch_file,
+                resume: args.resume,
+                max_parallel: args.max_parallel,
+                base_ref: args.base_ref,
+                export_patch_only: args.export_patch_only,
+                share_cargo_target: args.share_cargo_target,
                 port: args.port,
                 cdp_port: args.cdp_port,
                 mention,
-                ui_mode,
+                ui_mode: args.ui_mode,
+                task_reasoning: args.task_reasoning,
                 web_model_candidates,
                 stop_on_error: args.stop_on_error,
                 max_stdout_bytes: args.max_stdout_bytes,
                 report_path: args.report_path,
                 format,
                 selectors_path: args.selectors,
-            })
+            }))
             .await;
             std::process::exit(code);
         }
@@ -346,13 +476,13 @@ async fn main() {
                 DoctorCliFormat::Text => DoctorFormat::Text,
                 DoctorCliFormat::Json => DoctorFormat::Json,
             };
-            let code = run_doctor(DoctorOptions {
+            let code = Box::pin(run_doctor(DoctorOptions {
                 port: args.port,
                 cdp_port: args.cdp_port,
                 selectors_path: args.selectors,
                 format,
                 skip_cdp: args.skip_cdp,
-            })
+            }))
             .await;
             std::process::exit(code);
         }
@@ -362,11 +492,13 @@ async fn main() {
                 mention: args.mention,
                 lang: args.lang,
                 scope: args.scope,
+                mode: args.mode,
                 project_dir: args.project_dir,
                 dispatch_script: args.dispatch_script,
                 ui_mode: args.ui_mode,
                 web_model: args.web_model,
                 output: args.output,
+                skill_output: args.skill_output,
                 dry_run: args.dry_run,
                 force: args.force,
             });
@@ -386,6 +518,16 @@ async fn main() {
                     task_id,
                     abort_inflight,
                 } => run_task_cancel(port, &task_id, abort_inflight).await,
+                TaskAction::BatchStatus {
+                    port,
+                    batch_id,
+                    summary,
+                } => run_batch_status(port, batch_id.as_deref(), summary).await,
+                TaskAction::BatchCancel {
+                    port,
+                    batch_id,
+                    abort_inflight,
+                } => run_batch_cancel(port, &batch_id, abort_inflight).await,
                 TaskAction::Submit {
                     port,
                     task_file,
