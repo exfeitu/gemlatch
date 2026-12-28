@@ -205,7 +205,7 @@ function Close-ScriptJob($Job) {
 function Complete-ScriptJob($Job) {
     try {
         [void]$Job.PS.EndInvoke($Job.Handle)
-        return -not $Job.PS.HadErrors
+        return ($Job.PS.InvocationStateInfo.State -eq 'Completed' -and $Job.PS.Streams.Error.Count -eq 0)
     } catch { return $false }
     finally { Close-ScriptJob $Job }
 }

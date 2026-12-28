@@ -396,12 +396,15 @@ try {
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $ready = $false
+    # Only validate readiness here. The gateway reads the root-level TOML opt-in itself.
+    $policyHeader = ([IO.File]::ReadAllText($repoAllowlist) -split '(?m)^[ \t]*\[',2)[0]
+    $expectedShell = [bool]$EnableShellExec -or ($policyHeader -cmatch '(?m)^[ \t]*allow_shell_exec[ \t]*=[ \t]*true[ \t]*(?:#.*)?\r?$')
     $readinessError = 'no health response'
     while ($timer.Elapsed.TotalSeconds -lt 5) {
         if ($gatewayProcess.HasExited) { throw "Gateway exited early. See $gatewayLog" }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 1 -Proxy $null
-            $readinessError = Get-GatewayReadinessError $health ([bool]$EnableShellExec) ([bool]$EnableDelegate) ([bool]$EnableWebLead)
+            $readinessError = Get-GatewayReadinessError $health $expectedShell ([bool]$EnableDelegate) ([bool]$EnableWebLead)
             if ($null -eq $readinessError) {
                 $ready = $true
                 break
