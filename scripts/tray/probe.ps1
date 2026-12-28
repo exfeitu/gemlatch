@@ -27,10 +27,29 @@ function Test-RemoteCommand([string]$CommandLine) {
         $CommandLine -notmatch '(?:^|\s)--(?:logout|report|help)(?:\s|$)'
 }
 
+# Threadpool relaunches run "index.js remote" twice. Only collapse a pair
+# when the child's launcher argument agrees with the OS process tree.
+function Get-RemoteWorkers($Procs) {
+    $nodes = @($Procs | Where-Object CommandLine -Match '[\\/]dist[\\/]index\.js')
+    if ($nodes.Count -eq 2) {
+        foreach ($child in $nodes) {
+            if ($child.CommandLine -notmatch '(?:^|\s)"?--desktop-commander-threadpool-launcher-pid=(\d+)"?(?:\s|$)') { continue }
+            $launcherId = $Matches[1]
+            $parent = $nodes | Where-Object ProcessId -EQ $launcherId
+            if ($parent -and $child.ParentProcessId -eq $launcherId -and
+                $child.ProcessId -ne $launcherId -and $parent.CreationDate -and
+                $child.CreationDate -ge $parent.CreationDate) {
+                return $child
+            }
+        }
+    }
+    return $nodes
+}
+
 function Get-RemoteEvent([string]$Line) {
     switch -Regex ($Line) {
-        '^Device ready \(device |^Desktop Commander Remote is connected$' { return 'online' }
-        '^Channel (closed|error|subscription timed out)|^Realtime channel is not open|^Remote session expired|^This device is now offline|^Marking device offline|^Device marked as offline' { return 'lost' }
+        '^Device ready \(device |^Desktop Commander Remote is connected$|^Device status set to online$' { return 'online' }
+        '^Channel (closed|error|subscription timed out)|^Realtime channel is not open|^Remote session expired|^This device is now offline|^Marking device offline|^Device marked as offline|^Device status set to offline$' { return 'lost' }
         '^Device startup failed|^Channel joined but .*not ready|^Local MCP .*lost' { return 'error' }
         '^Starting MCP Device|^Connecting to Remote MCP|^Authenticating with Remote MCP|^Channel subscribed|^Channel subscription status: SUBSCRIBED' { return 'connecting' }
         '^Channel subscription status: (CHANNEL_ERROR|TIMED_OUT|CLOSED)' { return 'lost' }
@@ -39,7 +58,7 @@ function Get-RemoteEvent([string]$Line) {
 
 function Get-RemoteState($Procs, [string]$Directory) {
     if ($Procs.Count -eq 0) { return 'off' }
-    $workers = @($Procs | Where-Object CommandLine -Match '[\\/]dist[\\/]index\.js')
+    $workers = @(Get-RemoteWorkers $Procs)
     if ($workers.Count -eq 0) {
         if ((Get-Date) - $Procs[0].CreationDate -gt [timespan]::FromSeconds(90)) { return 'unverified' }
         return 'starting'
@@ -89,8 +108,9 @@ function Read-PrivateEndpoint([string]$Root, [string]$Origin) {
 
 # A ready message is historical evidence. Require a live connection too.
 function Test-RemoteSocket($Procs) {
-    $worker = $Procs | Where-Object CommandLine -Match '[\\/]dist[\\/]index\.js' | Select-Object -First 1
-    $sockets = Get-NetTCPConnection -State Established -OwningProcess $worker.ProcessId -ErrorAction SilentlyContinue
+    $workers = @(Get-RemoteWorkers $Procs)
+    if ($workers.Count -ne 1 -or !$workers[0].ProcessId) { return $false }
+    $sockets = Get-NetTCPConnection -State Established -OwningProcess $workers[0].ProcessId -ErrorAction SilentlyContinue
     return [bool]($sockets | Where-Object RemoteAddress -NotMatch '^(127\.|::1$|::ffff:127\.)' | Select-Object -First 1)
 }
 

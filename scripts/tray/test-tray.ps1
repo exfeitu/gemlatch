@@ -36,6 +36,37 @@ foreach ($case in @(
 }
 Assert-Equal (Get-RemoteState @($worker,$worker) $dir) unverified 'ambiguous workers'
 
+# A single Remote session can include npx, a threadpool launcher and its worker.
+$npx = [pscustomobject]@{ProcessId=10;CommandLine='node "X:\npm\bin\npx-cli.js" --yes desktop-commander remote'}
+$launcher = [pscustomobject]@{ProcessId=20;CommandLine="$command remote";CreationDate=(Get-Date).AddMinutes(-3)}
+$child = [pscustomobject]@{ProcessId=30;ParentProcessId=20;CommandLine="$command remote --desktop-commander-threadpool-launcher-pid=20";CreationDate=(Get-Date).AddMinutes(-1)}
+$family = @($npx,$launcher,$child)
+([datetime]::UtcNow.AddMinutes(-2).ToString('yyyy-MM-ddTHH:mm:ssZ')+'  Device status set to online') | Set-Content $log -Encoding UTF8
+Assert-Equal (Get-RemoteState $family $dir) unverified 'heartbeat before worker startup'
+$stamp = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+"$stamp  Device status set to online" | Add-Content $log -Encoding UTF8
+Assert-Equal (Get-RemoteState $family $dir) online 'threadpool worker heartbeat'
+Assert-Equal (Get-RemoteWorkers @($child,$launcher,$npx)).ProcessId 30 'worker before launcher'
+Assert-Equal (Get-RemoteState ($family + $worker) $dir) unverified 'additional independent worker'
+$child.ParentProcessId=25
+Assert-Equal (Get-RemoteState $family $dir) unverified 'launcher argument disagrees with OS'
+$child.ParentProcessId=20
+function Get-NetTCPConnection($State,$OwningProcess) {
+    if ($State -eq 'Established' -and $OwningProcess -eq $connectedId) {
+        [pscustomobject]@{RemoteAddress=$peer}
+    }
+}
+$connectedId=20
+$peer='192.0.2.1'
+Assert-Equal (Test-RemoteSocket $family) $false 'launcher socket cannot verify child'
+$connectedId=30
+Assert-Equal (Test-RemoteSocket $family) $true 'child socket'
+$peer='127.0.0.1'
+Assert-Equal (Test-RemoteSocket $family) $false 'local socket only'
+Assert-Equal (Test-RemoteSocket @($npx)) $false 'npx alone'
+"$stamp  Device status set to offline" | Add-Content $log -Encoding UTF8
+Assert-Equal (Get-RemoteState $family $dir) lost 'offline supersedes heartbeat'
+
 $cfg = @{Port=13006;NgrokApiPort=4040;RepoRoot=$dir;PollMs=4000;AutoStart=$false;DesktopCommanderAutoStart=$false}
 $healthFixture = @{status='ok';version='1.2.3';tools=8}
 $sessionFixture = @{status='online'}
