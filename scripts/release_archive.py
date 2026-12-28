@@ -39,6 +39,25 @@ def read_cargo_version(cargo_toml: Path) -> str:
     return version
 
 
+def check_portable(package):
+    # Check the actual bytes, including compiler diagnostics in binaries.
+    prefixes = {str(path) for path in (Path.home(), ROOT)}
+    prefixes.update({Path(path).as_posix() for path in prefixes})
+    needles = [prefix.lower().encode(enc) for prefix in prefixes
+               for enc in ("utf-8", "utf-16le") if len(prefix) > 3]
+    forbidden = {".runtime", "secret.key", "lead.key", "ngrok-local.yml", "config.json"}
+    for path in package.rglob("*"):
+        if path.name.lower() in forbidden or path.is_symlink():
+            raise SystemExit("Private or linked file in release input")
+        if path.is_file():
+            data = path.read_bytes().lower()
+            if any(value in data for value in needles):
+                raise SystemExit(f"Local path embedded in {path.name}. Build with scripts/build_release.py")
+    policy = tomllib.loads((package / "allowlist.toml").read_text(encoding="utf-8"))
+    if any(policy.get(name) for name in ("extra_read_roots", "extra_write_roots", "allow_unrestricted_fs")):
+        raise SystemExit("Release policy grants additional filesystem access")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--platform", choices=PLATFORMS, required=True)
@@ -77,15 +96,17 @@ def main():
             (package / "scripts").mkdir()
             for file in ("start.bat", "start-delegate.bat"):
                 shutil.copy2(ROOT / "scripts" / file, package / file)
-            for file in ("start.ps1", "stop.ps1", "rotate-key.ps1", "verify-public.ps1", "start-chrome.ps1"):
+            for file in ("update.ps1", "ReleaseUpdate.cs", "portable.ps1", "start.ps1", "stop.ps1", "rotate-key.ps1", "verify-public.ps1", "start-chrome.ps1"):
                 shutil.copy2(ROOT / "scripts" / file, package / "scripts" / file)
             tray = package / "scripts/tray"
             tray.mkdir()
             for file in ("gemlatch-tray.ps1", "probe.ps1", "TrayMenu.cs", "gemlatch.svg",
-                         "render-icons.ps1", "README.md", "Preview.cs", "build-preview.ps1", "test-tray.ps1"):
+                         "render-icons.ps1", "notifications.ps1", "README.md", "Preview.cs", "build-preview.ps1", "test-tray.ps1"):
                 shutil.copy2(ROOT / "scripts/tray" / file, tray / file)
+            check_portable(package)
             archive = Path(shutil.make_archive(str(output / name), "zip", base, name))
         else:
+            check_portable(package)
             archive = Path(shutil.make_archive(str(output / name), "gztar", base, name))
         unpacked = base / "unpacked"
         unpacked.mkdir()

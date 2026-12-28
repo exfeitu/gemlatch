@@ -4,6 +4,8 @@ param(
     # Path to the workspace directory exposed through the MCP sandbox.
     [string]$Workspace = $env:GEMINI_MCP_WORKSPACE,
     [int]$Port = 3006,
+    [switch]$Recover,
+    [ValidateRange(1,65535)][int]$NgrokApiPort = 4040,
     # Used by rotate-key.ps1. The gateway rotates atomically during startup.
     [switch]$RotateKey,
     # Keep credentials private unless the operator explicitly passes -RedactUrl:$false.
@@ -35,6 +37,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'portable.ps1')
 $runtimeDir = Join-Path $repoRoot '.runtime'
 # Resolve the gateway from either a source build (target\release) or a portable
 # unzipped release where gemlatch.exe sits in the extraction root. The actual
@@ -60,6 +63,7 @@ $gatewayProcess = $null
 $tunnelProcess = $null
 $cleanupNeeded = $false
 $state = [ordered]@{
+    Port = $Port
     Gateway = $null
     Tunnel = $null
     enable_delegate = [bool]$EnableDelegate
@@ -245,25 +249,42 @@ try {
     catch [System.Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw 'Another gateway operation is running. Try again when it finishes.' }
 
-    if ([string]::IsNullOrWhiteSpace($Workspace)) {
-        throw 'Specify -Workspace <path> or set $env:GEMINI_MCP_WORKSPACE. Example: .\scripts\start.ps1 -Workspace "D:\path\to\your\project"'
-    }
-    if (-not (Test-Path -LiteralPath $Workspace -PathType Container)) {
-        throw "Workspace directory does not exist: $Workspace"
-    }
-    $resolvedWorkspace = (Resolve-Path -LiteralPath $Workspace -ErrorAction Stop).ProviderPath
-    # Prefer the source build output, then fall back to the portable layout
-    # (gemlatch.exe next to this script's parent folder).
-    if (Test-Path -LiteralPath $sourceBuildExe -PathType Leaf) {
-        $gatewayExe = $sourceBuildExe
-    } elseif (Test-Path -LiteralPath $portableExe -PathType Leaf) {
-        $gatewayExe = $portableExe
-    } else {
+    $gatewayExe = Get-GatewayBinary $repoRoot
+    $resolvedWorkspace = Resolve-GatewayWorkspace $repoRoot $Workspace
+    if (!(Test-Path -LiteralPath $gatewayExe -PathType Leaf)) {
         throw ("Could not find the gemlatch executable. Looked for:`n" +
             "  - $sourceBuildExe (source build)`n" +
             "  - $portableExe (portable / unzipped release)`n" +
             "Build it with: cargo build --release`n" +
             "Or download a prebuilt release from https://github.com/exfeitu/gemlatch/releases/latest and unzip it here.")
+    }
+    if ($Recover) {
+        if ($RotateKey -or $RotateLeadKey -or $Tunnel -ne 'ngrok') { throw 'Invalid recovery mode.' }
+        if (Test-Path -LiteralPath $stateFile) {
+            $prior = [IO.File]::ReadAllText($stateFile) | ConvertFrom-Json
+            if (($prior.PSObject.Properties['Port'] -and $prior.Port -ne $Port) -or
+                ($prior.Tunnel -and $prior.Tunnel.Provider -ne 'ngrok')) { throw 'Different managed service.' }
+            foreach ($role in 'Gateway','Tunnel') {
+                $record = $prior.$role
+                if (!$record) { continue }
+                $state[$role] = $record
+                $owned = Get-Process -Id $record.Id -ErrorAction SilentlyContinue
+                if (!$owned -or $owned.StartTime.ToUniversalTime().Ticks -ne $record.StartTimeUtcTicks) { continue }
+                if (!$owned.Path -or $owned.Path -ine $record.Executable) { throw 'Unexpected process identity.' }
+                if ($role -eq 'Gateway') {
+                    if ($owned.Path -ine $gatewayExe) { throw 'Different gateway installation.' }
+                    $gatewayProcess = $owned
+                } else { $tunnelProcess = $owned }
+            }
+            # Never enable optional permissions from a stale process ledger.
+            if ($prior.enable_delegate -ne [bool]$EnableDelegate -or
+                $prior.enable_shell_exec -ne [bool]$EnableShellExec -or
+                $prior.enable_web_lead -ne [bool]$EnableWebLead) { throw 'Restart with the original permission flags.' }
+        }
+        $ports = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+            ForEach-Object { $_.Port }
+        if (!$gatewayProcess -and $ports -contains $Port) { throw 'Gateway port in use.' }
+        if (!$tunnelProcess -and $ports -contains $NgrokApiPort) { throw 'Tunnel port in use.' }
     }
     if ($EnableWebLead -and -not $EnableDelegate) {
         throw '--enable-web-lead requires --enable-delegate'
@@ -303,7 +324,7 @@ try {
         }
     }
     if ($resolvedTunnel -eq 'ngrok') {
-        if ($null -eq $ngrokExe) {
+        if ($null -eq $ngrokExe -or ($tunnelProcess -and $tunnelProcess.Path -ine $ngrokExe)) {
             throw ("ngrok was not found in PATH or the GemLatch root folder ($repoRoot).`n" +
                 "Install it with: winget install Ngrok.Ngrok`n" +
                 "Then configure your token: ngrok config add-authtoken <your-token>`n" +
@@ -321,7 +342,7 @@ try {
     }
 
     New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
-    if ($PSBoundParameters.ContainsKey('NgrokDomain') -and $null -ne $ngrokSpec) {
+    if (!$Recover -and $PSBoundParameters.ContainsKey('NgrokDomain') -and $null -ne $ngrokSpec) {
         $cleanDomain = $NgrokDomain.Trim()
         [IO.File]::WriteAllText($ngrokDomainFile, "$cleanDomain`r`n", $utf8)
         Write-Host "Saved static ngrok domain ($cleanDomain) to $ngrokDomainFile for future start.bat / start-delegate.bat runs." -ForegroundColor Cyan
@@ -329,49 +350,50 @@ try {
     $previousKey = if (Test-Path -LiteralPath $keyFile -PathType Leaf) { Get-PrivateKey } else { $null }
     $previousLeadKey = if (($EnableWebLead -or $RotateLeadKey) -and (Test-Path -LiteralPath $leadKeyFile -PathType Leaf)) { Get-PrivateKey -Path $leadKeyFile -Label 'lead.key' } else { $null }
 
-    # Stop only this gateway/tunnel pair, never unrelated processes.
-    & (Join-Path $PSScriptRoot 'stop.ps1') -Port $Port
-    $cleanupNeeded = $true
-
-    # Never load allowlist.toml from inside the sandboxed workspace itself.
-    $resolvedRepoRoot = (Resolve-Path -LiteralPath $repoRoot).ProviderPath.TrimEnd('\')
-    $workspacePrefix = $resolvedWorkspace.TrimEnd('\') + '\'
+    # Never copy the policy into a shared temporary file. Only a colocated
+    # executable can protect its own allowlist inside the workspace.
     $allowlistArg = $repoAllowlist
-    if ($resolvedRepoRoot -ieq $resolvedWorkspace.TrimEnd('\') -or $repoAllowlist.StartsWith($workspacePrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        # Copy allowlist.toml to $env:TEMP so it stays strictly outside --root.
-        $runtimeAllowlist = Join-Path $env:TEMP 'gemlatch-allowlist.toml'
-        Copy-Item -LiteralPath $repoAllowlist -Destination $runtimeAllowlist -Force
-        $allowlistArg = $runtimeAllowlist
+    $prefix = $resolvedWorkspace.TrimEnd('\') + '\'
+    if ($repoAllowlist.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -and
+        $prefix -ine ((Split-Path -Parent $gatewayExe).TrimEnd('\') + '\')) {
+        throw 'Select a workspace that does not contain the launcher and its security policy.'
+    }
+    # Automatic recovery never invokes stop or tears down a healthy peer.
+    if (!$Recover) {
+        & (Join-Path $PSScriptRoot 'stop.ps1') -Port $Port
+        $cleanupNeeded = $true
     }
 
-    [IO.File]::WriteAllText($lastWorkspaceFile, "$resolvedWorkspace`r`n", $utf8)
-    $arguments = @(
-        '--root', ('"{0}"' -f $resolvedWorkspace),
-        '--host', '127.0.0.1',
-        '--port', "$Port",
-        '--allowlist', ('"{0}"' -f $allowlistArg),
-        '--key-file', ('"{0}"' -f $keyFile)
-    )
-    if ($EnableShellExec) { $arguments += '--enable-shell-exec' }
-    if ($EnableDelegate) { $arguments += '--enable-delegate' }
-    if ($EnableWebLead) {
-        $arguments += '--enable-web-lead'
-    }
-    if ($EnableWebLead -or $RotateLeadKey) {
-        $arguments += @('--lead-key-file', ('"{0}"' -f $leadKeyFile))
-        if ($RotateLeadKey) { $arguments += '--rotate-lead-key' }
-    }
-    if ($PSBoundParameters.ContainsKey('MaxGlobalWorkers')) {
-        $arguments += @('--max-global-workers', "$MaxGlobalWorkers")
-    }
-    if ($RotateKey) { $arguments += '--rotate-key' }
+    if (!$gatewayProcess) {
+        [IO.File]::WriteAllText($lastWorkspaceFile, "$resolvedWorkspace`r`n", $utf8)
+        $arguments = @(
+            '--root', ('"{0}"' -f $resolvedWorkspace),
+            '--host', '127.0.0.1',
+            '--port', "$Port",
+            '--allowlist', ('"{0}"' -f $allowlistArg),
+            '--key-file', ('"{0}"' -f $keyFile)
+        )
+        if ($EnableShellExec) { $arguments += '--enable-shell-exec' }
+        if ($EnableDelegate) { $arguments += '--enable-delegate' }
+        if ($EnableWebLead) {
+            $arguments += '--enable-web-lead'
+        }
+        if ($EnableWebLead -or $RotateLeadKey) {
+            $arguments += @('--lead-key-file', ('"{0}"' -f $leadKeyFile))
+            if ($RotateLeadKey) { $arguments += '--rotate-lead-key' }
+        }
+        if ($PSBoundParameters.ContainsKey('MaxGlobalWorkers')) {
+            $arguments += @('--max-global-workers', "$MaxGlobalWorkers")
+        }
+        if ($RotateKey) { $arguments += '--rotate-key' }
 
-    # Both programs log to stderr. Keep stdout separate because Start-Process cannot merge them.
-    $gatewayProcess = Start-Process -FilePath $gatewayExe -ArgumentList $arguments -WorkingDirectory $repoRoot `
-        -WindowStyle Hidden -RedirectStandardError $gatewayLog `
-        -RedirectStandardOutput (Join-Path $runtimeDir 'gateway.stdout.log') -PassThru
-    Save-ProcessState 'Gateway' $gatewayProcess
+        # Both programs log to stderr. Keep stdout separate because Start-Process cannot merge them.
+        $gatewayProcess = Start-Process -FilePath $gatewayExe -ArgumentList $arguments -WorkingDirectory $repoRoot `
+            -WindowStyle Hidden -RedirectStandardError $gatewayLog `
+            -RedirectStandardOutput (Join-Path $runtimeDir 'gateway.stdout.log') -PassThru
+        Save-ProcessState 'Gateway' $gatewayProcess
 
+    }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $ready = $false
     $readinessError = 'no health response'
@@ -400,27 +422,29 @@ try {
 
     $origin = $null
     if ($resolvedTunnel -eq 'ngrok') {
-        $existingApi = $null
-        try { $existingApi = Invoke-RestMethod -Uri 'http://127.0.0.1:4040/api/tunnels' -TimeoutSec 1 -Proxy $null } catch { }
-        if ($null -ne $existingApi) { throw 'Port 4040 is already serving an ngrok local API. Stop the other ngrok instance before running start.ps1, or pass -Tunnel cloudflared.' }
-        $ngrokArgs = @('http', "127.0.0.1:$Port", '--log=stdout', '--log-format=logfmt', '--inspect=false')
-        if ($dedicated) { $ngrokArgs += @('--config', ('"{0}"' -f $localNgrokConfig)) }
-        if ($null -ne $ngrokSpec) { $ngrokArgs += $ngrokSpec.Flag }
-        $domainVal = if ($null -ne $ngrokSpec) { $ngrokSpec.Value } else { '' }
-        # Only the dedicated account uses a direct connection.
-        $previousHttp = $env:HTTP_PROXY
-        $previousHttps = $env:HTTPS_PROXY
-        try {
-            if ($dedicated) {
-                $env:HTTP_PROXY = $null
-                $env:HTTPS_PROXY = $null
+        if (!$tunnelProcess) {
+            $existingApi = $null
+            try { $existingApi = Invoke-RestMethod -Uri "http://127.0.0.1:$NgrokApiPort/api/tunnels" -TimeoutSec 1 -Proxy $null } catch { }
+            if ($null -ne $existingApi) { throw 'Port 4040 is already serving an ngrok local API. Stop the other ngrok instance before running start.ps1, or pass -Tunnel cloudflared.' }
+            $ngrokArgs = @('http', "127.0.0.1:$Port", '--log=stdout', '--log-format=logfmt', '--inspect=false')
+            if ($dedicated) { $ngrokArgs += @('--config', ('"{0}"' -f $localNgrokConfig)) }
+            if ($null -ne $ngrokSpec) { $ngrokArgs += $ngrokSpec.Flag }
+            $domainVal = if ($null -ne $ngrokSpec) { $ngrokSpec.Value } else { '' }
+            # Only the dedicated account uses a direct connection.
+            $previousHttp = $env:HTTP_PROXY
+            $previousHttps = $env:HTTPS_PROXY
+            try {
+                if ($dedicated) {
+                    $env:HTTP_PROXY = $null
+                    $env:HTTPS_PROXY = $null
+                }
+                $tunnelProcess = Start-Process -FilePath $ngrokExe -ArgumentList $ngrokArgs -WorkingDirectory $repoRoot -WindowStyle Hidden -RedirectStandardOutput $tunnelLog -RedirectStandardError $tunnelStderrLog -PassThru
+            } finally {
+                $env:HTTP_PROXY = $previousHttp
+                $env:HTTPS_PROXY = $previousHttps
             }
-            $tunnelProcess = Start-Process -FilePath $ngrokExe -ArgumentList $ngrokArgs -WorkingDirectory $repoRoot -WindowStyle Hidden -RedirectStandardOutput $tunnelLog -RedirectStandardError $tunnelStderrLog -PassThru
-        } finally {
-            $env:HTTP_PROXY = $previousHttp
-            $env:HTTPS_PROXY = $previousHttps
+            Save-ProcessState 'Tunnel' $tunnelProcess 'ngrok' $domainVal
         }
-        Save-ProcessState 'Tunnel' $tunnelProcess 'ngrok' $domainVal
         $timer.Restart()
         while ($timer.Elapsed.TotalSeconds -lt 15) {
             if ($gatewayProcess.HasExited) { throw "Gateway stopped while starting ngrok. See $gatewayLog" }
@@ -434,11 +458,11 @@ try {
                 throw "ngrok exited early.$hint`nTunnel log tail:`n$tail"
             }
             try {
-                $resp = Invoke-RestMethod -Uri 'http://127.0.0.1:4040/api/tunnels' -TimeoutSec 2 -Proxy $null
+                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$NgrokApiPort/api/tunnels" -TimeoutSec 2 -Proxy $null
                 if ($null -ne $resp -and $null -ne $resp.tunnels) {
                     $hit = @($resp.tunnels | Where-Object {
                         $_.proto -eq 'https' -and [string]$_.public_url -match '^https://' -and
-                        ($null -eq $_.config -or [string]::IsNullOrWhiteSpace([string]$_.config.addr) -or [string]$_.config.addr -match "(?:127\.0\.0\.1|localhost):$Port/?$")
+                        ($null -ne $_.config -and [string]$_.config.addr -match "^(?:https?://)?(?:127\.0\.0\.1|localhost):$Port/?$")
                     })
                     if ($hit.Count -gt 0) { $origin = ([string]$hit[0].public_url).TrimEnd('/'); break }
                 }
@@ -447,7 +471,7 @@ try {
         }
         if ([string]::IsNullOrWhiteSpace($origin)) {
             $tail = Get-TailLines (Read-TunnelLog)
-            throw "ngrok did not expose an HTTPS tunnel on 127.0.0.1:4040/api/tunnels within 15 seconds. Check your ngrok setup (e.g. ngrok config add-authtoken <your-token>) or pass -Tunnel cloudflared.`nTunnel log tail:`n$tail"
+            throw "ngrok did not expose an HTTPS tunnel on 127.0.0.1:$NgrokApiPort/api/tunnels within 15 seconds. Check your ngrok setup (e.g. ngrok config add-authtoken <your-token>) or pass -Tunnel cloudflared.`nTunnel log tail:`n$tail"
         }
         $gatewayProcess.Refresh(); $tunnelProcess.Refresh()
         if ($gatewayProcess.HasExited -or $tunnelProcess.HasExited) { throw 'A gateway/tunnel process exited before startup completed.' }

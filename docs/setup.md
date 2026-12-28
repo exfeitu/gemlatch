@@ -19,9 +19,11 @@ Download the matching archive from [GitHub Releases](https://github.com/exfeitu/
 
 | Platform | Archive | How to start |
 |---|---|---|
-| Windows (x86_64) | `gemlatch-<version>-windows-x86_64.zip` | Double-click `start.bat` (reuses last workspace or prompts for a path; invokes `scripts\start.ps1` with `-ExecutionPolicy Bypass`) |
+| Windows (x86_64) | `gemlatch-<version>-windows-x86_64.zip` | Double-click `start.bat` (press Enter to use the selected workspace or the executable directory on first use; invokes `scripts\start.ps1` with `-ExecutionPolicy Bypass`) |
 | Linux (x86_64) | `gemlatch-<version>-linux-x86_64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
 | macOS (Apple Silicon) | `gemlatch-<version>-macos-aarch64.tar.gz` | `./gemlatch --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
+
+On Windows, extract to a dedicated writable directory. Without an explicit or saved workspace, the Windows gateway uses the actual executable directory. The shortcut working directory does not grant access. Saved selections must remain valid. Application files, runtime credentials and the update cache are protected.
 
 On Windows the optional [tray](../scripts/tray/README.md) uses `scripts/tray/config.json`. To monitor an existing gateway, set its `Port` to the running gateway port before using the controls. The tray defaults to 13006, while `start.bat` defaults to 3006.
 

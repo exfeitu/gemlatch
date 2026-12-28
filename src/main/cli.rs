@@ -20,6 +20,7 @@ use super::AppResult;
 pub(super) struct Cli {
     #[command(subcommand)]
     pub(super) command: Option<Commands>,
+    /// Explicit workspace. On Windows defaults to the saved workspace or executable directory.
     #[arg(long, value_parser = parse_root)]
     pub(super) root: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1")]

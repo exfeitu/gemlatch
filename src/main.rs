@@ -23,6 +23,8 @@ mod auth;
 mod cli;
 #[path = "main/managed.rs"]
 mod managed;
+#[path = "main/portable.rs"]
+mod portable;
 #[path = "main/server.rs"]
 mod server;
 #[cfg(test)]
@@ -88,27 +90,28 @@ async fn run(cli: Cli) -> AppResult<()> {
     if cli.enable_web_lead && !cli.enable_delegate {
         return Err(io::Error::other("--enable-web-lead requires --enable-delegate").into());
     }
-    let root = match cli.root {
-        Some(path) => {
-            if path.as_os_str().is_empty() || !path.is_dir() {
+    if !matches!(cli.host.as_str(), "127.0.0.1" | "localhost") {
+        return Err(io::Error::other("--host must be exactly 127.0.0.1 or localhost").into());
+    }
+    let exe_dir = std::fs::canonicalize(std::env::current_exe()?)?
+        .parent()
+        .ok_or_else(|| io::Error::other("executable has no parent directory"))?
+        .to_path_buf();
+    // Portable discovery belongs to the Windows launchers. Keep the original
+    // explicit-root contract for other platforms.
+    let root = if cfg!(windows) {
+        portable::workspace(cli.root, &exe_dir)?
+    } else {
+        match cli.root {
+            Some(root) if root.is_dir() => root,
+            None if cli.unrestricted_fs => std::env::current_dir()?,
+            _ => {
                 return Err(
                     io::Error::other("--root must be a non-empty existing directory").into(),
                 );
             }
-            path
-        }
-        None if cli.unrestricted_fs => std::env::current_dir()?,
-        None => {
-            return Err(io::Error::other("--root must be a non-empty existing directory").into());
         }
     };
-    if !matches!(cli.host.as_str(), "127.0.0.1" | "localhost") {
-        return Err(io::Error::other("--host must be exactly 127.0.0.1 or localhost").into());
-    }
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .ok_or_else(|| io::Error::other("executable has no parent directory"))?
-        .to_path_buf();
     let allowlist = std::fs::canonicalize(match cli.allowlist {
         Some(path) => path,
         None => exe_dir.join("allowlist.toml"),
@@ -128,7 +131,7 @@ async fn run(cli: Cli) -> AppResult<()> {
             )
             .into());
         }
-        if !cli.unrestricted_fs {
+        if !cli.unrestricted_fs && (!cfg!(windows) || std::fs::canonicalize(&root)? != exe_dir) {
             ensure_path_outside_root(&root, &lead_key_file)?;
         }
     }
@@ -139,6 +142,10 @@ async fn run(cli: Cli) -> AppResult<()> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(io::Error::other)?;
     let mut protected_paths = vec![allowlist.clone(), key_file.clone(), lead_key_file.clone()];
+    if cfg!(windows) {
+        protected_paths.extend(portable::controls(&exe_dir));
+        protected_paths.push(std::fs::canonicalize(std::env::current_exe()?)?);
+    }
     for base in [&allowlist, &key_file, &lead_key_file] {
         if let Some(parent) = base.parent() {
             protected_paths.push(parent.join("current-mcp-url.txt"));

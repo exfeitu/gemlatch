@@ -236,12 +236,31 @@ impl AllowlistExecutor {
         config_path: impl AsRef<Path>,
         cli_unrestricted: bool,
     ) -> Result<Self, ExecError> {
+        Self::load_protected(root, config_path, cli_unrestricted, &[])
+    }
+
+    pub(crate) fn load_protected(
+        root: impl AsRef<Path>,
+        config_path: impl AsRef<Path>,
+        cli_unrestricted: bool,
+        controls: &[PathBuf],
+    ) -> Result<Self, ExecError> {
         let source = fs::read_to_string(&config_path)?;
         let config: AllowlistConfig =
             toml::from_str(&source).map_err(|error| ExecError::InvalidConfig(error.to_string()))?;
         let unrestricted = cli_unrestricted || config.allow_unrestricted_fs;
         if !unrestricted {
-            Self::ensure_outside_root(root.as_ref(), config_path.as_ref())?;
+            // Only the installed policy may be inside the portable workspace,
+            // and only when the caller enforces that exact path as protected.
+            let canonical = fs::canonicalize(config_path.as_ref())?;
+            let workspace = fs::canonicalize(root.as_ref())?;
+            if !cfg!(windows)
+                || canonical != workspace.join("allowlist.toml")
+                || !controls.contains(&canonical)
+                || fs::canonicalize(std::env::current_exe()?)?.parent() != Some(workspace.as_path())
+            {
+                Self::ensure_outside_root(root.as_ref(), config_path.as_ref())?;
+            }
             for extra_root in &config.extra_write_roots {
                 Self::ensure_outside_root(extra_root, config_path.as_ref())?;
             }

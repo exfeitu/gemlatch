@@ -6,9 +6,9 @@
 #
 # 用法：由计划任务在登录时隐藏启动，或直接
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tray\gemlatch-tray.ps1
-# 首次运行会在本目录生成 config.json（本机路径，不入库）与 gemlatch-*.ico。
+# 首次运行会在本目录生成 config.json（本机路径，不入库）与 .icons 图标缓存。
 
-param([string]$CaptureDirectory)
+param([string]$CaptureDirectory,[switch]$AfterUpdate)
 
 $AppDir = $PSScriptRoot
 if (-not $AppDir) { $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -25,6 +25,13 @@ trap {
     exit 1
 }
 
+# Resume an interrupted swap before loading any menu or service code.
+if (!$CaptureDirectory -and (Test-Path -LiteralPath (Join-Path $AppDir '..\..\.runtime\updates\pending'))) {
+    $ErrorActionPreference='Stop'
+    & (Join-Path $AppDir '..\update.ps1') -Action Repair
+    $AfterUpdate=$true
+}
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -32,9 +39,11 @@ $ErrorActionPreference = 'Stop'
 Add-Type -Path (Join-Path $AppDir 'TrayMenu.cs') -ReferencedAssemblies System.Drawing,System.Windows.Forms
 [GemLatch.TrayMenu]::EnableDpi()
 . (Join-Path $AppDir 'probe.ps1')
+. (Join-Path $AppDir 'notifications.ps1')
+. (Join-Path $AppDir '..\portable.ps1')
 $ProgressPreference    = 'SilentlyContinue'
 
-# Capture exits before task discovery, icon generation, timers and service actions.
+# Capture has a private icon cache and never registers a sender or controls services.
 if (-not $CaptureDirectory) {
     $mutex = [System.Threading.Mutex]::new($false, 'GemLatchTray_SingleInstance')
     try { if (-not $mutex.WaitOne(0)) { exit 0 } } catch [Threading.AbandonedMutexException] {}
@@ -67,8 +76,7 @@ function Find-RepoRoot {
 function Get-Config {
     $repo = Find-RepoRoot
     if (-not $repo) { $repo = $AppDir }
-    $ws = $env:GEMINI_MCP_WORKSPACE
-    if ([string]::IsNullOrWhiteSpace($ws)) { $ws = Split-Path -Parent $repo }
+    $ws = ''
 
     $cfg = [ordered]@{
         RepoRoot                  = $repo
@@ -77,6 +85,7 @@ function Get-Config {
         NgrokApiPort              = 4040
         NgrokDomain               = ''
         AutoStart                 = $false
+        AutoCheckUpdates          = $true
         DesktopCommanderAutoStart = $false
         DesktopCommanderPackage   = '@wonderwhy-er/desktop-commander@latest'
         PollMs                    = 4000
@@ -85,6 +94,11 @@ function Get-Config {
     if (Test-Path -LiteralPath $ConfigPath) {
         try {
             $j = (Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8) | ConvertFrom-Json
+            if (!$j -or $j -isnot [pscustomobject] -or
+                ($j.PSObject.Properties['Workspace'] -and
+                ($j.Workspace -isnot [string] -or $j.Workspace -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)'))) {
+                throw 'Invalid saved workspace.'
+            }
             foreach ($k in @($cfg.Keys)) {
                 if ($null -ne $j.$k) { $cfg[$k] = $j.$k }
             }
@@ -92,7 +106,9 @@ function Get-Config {
             Write-Log 'config parse failed'
             throw
         }
-    } elseif (-not $CaptureDirectory) {
+    }
+    $cfg.Workspace = Resolve-GatewayWorkspace $cfg.RepoRoot $cfg.Workspace -IgnoreTray
+    if (!(Test-Path -LiteralPath $ConfigPath) -and !$CaptureDirectory) {
         $text = $cfg | ConvertTo-Json
         [System.IO.File]::WriteAllText($ConfigPath, $text, (New-Object System.Text.UTF8Encoding($false)))
         Write-Log 'config.json created with defaults'
@@ -122,7 +138,8 @@ function Set-ProbeView($Result) {
 
 if ($CaptureDirectory) {
     Set-ProbeView (Get-TrayProbe $Cfg)
-    $logoFile = Join-Path $AppDir "gemlatch-$($View.Pair)-$($View.RemoteIcon).ico"
+    $captureAssets = & (Join-Path $AppDir 'render-icons.ps1') -AssetsOnly -OutDir (Join-Path $CaptureDirectory '.icons')
+    $logoFile = $captureAssets.States["$($View.Pair)-$($View.RemoteIcon)"]
     if (Test-Path -LiteralPath $logoFile) { $Ui.Logo = [Drawing.Icon]::new($logoFile,48,48) }
     $Ui.Update($View)
     $menu = $Ui.Root
@@ -148,9 +165,14 @@ if (Test-Path -LiteralPath $ThemeFile) {
     if ($mode -in 'light','dark','system') { $Ui.Theme=$mode; $Ui.Prepare() }
 }
 
-$script:StartAttempts = $script:DcStartAttempts = 0
+$script:PairRetry = @{}
+$script:RemoteRetry = @{}
 $script:LastAttempt = $script:DcLastAttempt = [datetime]::MinValue
-$script:SuppressAuto = $script:DcSuppressAuto = $false
+$script:SuppressAuto = $script:DcSuppressAuto = [bool]$AfterUpdate
+$script:NextCheck=(Get-Date).AddSeconds(25)
+$script:ReadyTag=''
+$script:ReleaseJob=$null
+$script:Installing=$script:RestartTray=$false
 $script:NextPoll = [datetime]::MinValue
 $script:Generation = 0
 $script:Previous = ''
@@ -188,7 +210,7 @@ function Complete-ScriptJob($Job) {
     finally { Close-ScriptJob $Job }
 }
 
-function Start-GemLatch {
+function Start-GemLatch([switch]$Recover) {
     $scriptPath = Join-Path $script:Cfg.RepoRoot 'scripts\start.ps1'
     if (-not (Test-Path -LiteralPath $scriptPath)) {
         Write-Log 'start aborted: missing file'
@@ -196,6 +218,8 @@ function Start-GemLatch {
     }
 
     $params = @{ RedactUrl = $true; Workspace = [string]$script:Cfg.Workspace; Port = [int]$script:Cfg.Port }
+    $params.NgrokApiPort = [int]$script:Cfg.NgrokApiPort
+    if ($Recover) { $params.Recover=$true; $params.Tunnel='ngrok' }
     if ($script:Cfg.NgrokDomain) { $params['NgrokDomain'] = [string]$script:Cfg.NgrokDomain }
 
     try {
@@ -251,7 +275,10 @@ function Start-DesktopCommander {
     $pkg = [string]$script:Cfg.DesktopCommanderPackage
     if ([string]::IsNullOrWhiteSpace($pkg)) { $pkg = '@wonderwhy-er/desktop-commander@latest' }
     $workDir = [string]$script:Cfg.Workspace
-    if (-not (Test-Path -LiteralPath $workDir -PathType Container)) { $workDir = $script:Cfg.RepoRoot }
+    if (-not (Test-Path -LiteralPath $workDir -PathType Container)) {
+        Write-Log 'dc start aborted: workspace unavailable'
+        return $false
+    }
 
     try {
         $proc = Start-Process -FilePath $nodeExe `
@@ -289,87 +316,20 @@ function Stop-DesktopCommander {
     return ($stopped -eq $procs.Count)
 }
 
-# ---- 图标 ----
-# 双状态图标是生成物（不入库）：20B 右上与左下显示网关和隧道，左上与右下显示 Remote
-$glIconKeys = @('online', 'local', 'alert', 'offline')
-$dcIconKeys = @('on', 'starting', 'off')
-$iconNames = @()
-foreach ($gk in $glIconKeys) {
-    foreach ($dk in $dcIconKeys) {
-        $iconNames += ("gemlatch-{0}-{1}.ico" -f $gk, $dk)
-    }
-}
-$missingIcons = @($iconNames | Where-Object { -not (Test-Path -LiteralPath (Join-Path $AppDir $_)) })
-$renderer = Join-Path $AppDir 'render-icons.ps1'
-if ($missingIcons.Count -gt 0 -and (Test-Path -LiteralPath $renderer)) {
-    try {
-        & $renderer -OutDir $AppDir | Out-Null
-        Write-Log ('icons rendered on demand ({0} missing)' -f $missingIcons.Count)
-    } catch {
-        Write-Log 'icon render failed'
-    }
-}
-
-function New-FallbackIcon {
-    param([string]$Inner, [string]$Ring, [int]$Size = 16)
-
-    $bmp = [System.Drawing.Bitmap]::new(64, 64)
-    $g   = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.Clear([System.Drawing.Color]::Transparent)
-    $bOuter = [System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml($Ring))
-    $bInner = [System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml($Inner))
-    $g.FillEllipse($bOuter, 1, 1, 62, 62)
-    $g.FillEllipse($bInner, 15, 15, 34, 34)
-    $g.Dispose()
-    $h    = $bmp.GetHicon()
-    $base = [System.Drawing.Icon]::FromHandle($h)
-    return [System.Drawing.Icon]::new($base, $Size, $Size)
-}
-
-$script:IconSource = @{}
-function Get-StateIcon {
-    param([string]$FileName, [string]$Inner, [string]$Ring)
-
-    $path = Join-Path $AppDir $FileName
-    if (Test-Path -LiteralPath $path) {
-        try {
-            $sz  = [System.Windows.Forms.SystemInformation]::SmallIconSize
-            $ico = [System.Drawing.Icon]::new($path, $sz.Width, $sz.Height)
-            $script:IconSource[$FileName] = "ico:$($ico.Width)"
-            return $ico
-        } catch {
-            $script:IconSource[$FileName] = 'ico-failed'
-        }
-    } else {
-        $script:IconSource[$FileName] = 'missing'
-    }
-    return New-FallbackIcon -Inner $Inner -Ring $Ring
-}
-
-$fallbackColors = @{
-    online  = @('#22C55E', '#14532D')
-    local   = @('#F59E0B', '#78350F')
-    alert   = @('#EF4444', '#7F1D1D')
-    offline = @('#CBD5E1', '#334155')
-}
+# One SVG generates the full-color sender and every two-service tray state.
+$script:Assets = & (Join-Path $AppDir 'render-icons.ps1') -AssetsOnly -OutDir (Join-Path $AppDir '.icons')
 $script:Icons = @{}
-foreach ($gk in $glIconKeys) {
-    foreach ($dk in $dcIconKeys) {
-        $fn = "gemlatch-{0}-{1}.ico" -f $gk, $dk
-        $fc = $fallbackColors[$gk]
-        $script:Icons["$gk-$dk"] = Get-StateIcon -FileName $fn -Inner $fc[0] -Ring $fc[1]
-    }
+$sz = [Windows.Forms.SystemInformation]::SmallIconSize
+$lines = @("time = $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')", "smallIcon = $($sz.Width)px")
+foreach ($entry in $Assets.States.GetEnumerator()) {
+    $icon = [Drawing.Icon]::new($entry.Value,$sz.Width,$sz.Height)
+    $script:Icons[$entry.Key] = $icon
+    $lines += "$([IO.Path]::GetFileName($entry.Value)) = ico:$($icon.Width)"
 }
-
-try {
-    $lines = @(
-        "time      = $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-        "smallIcon = $([System.Windows.Forms.SystemInformation]::SmallIconSize.Width)px"
-    )
-    foreach ($k in ($script:IconSource.Keys | Sort-Object)) { $lines += ("{0} = {1}" -f $k, $script:IconSource[$k]) }
-    $lines | Set-Content -Path $CheckFile -Encoding UTF8
-} catch { }
+try { $lines | Set-Content -LiteralPath $CheckFile -Encoding UTF8 } catch { }
+$script:Sender = $null
+try { $script:Sender = New-GemLatchSender $Assets.Logo }
+catch { Write-Log 'notification registration unavailable' }
 
 # ---- 托盘 ----
 $context = [System.Windows.Forms.ApplicationContext]::new()
@@ -389,10 +349,6 @@ try {
     $View.Login = $Task -and $Task.State -ne 'Disabled'
 } catch { Write-Log 'login task unavailable' }
 
-function Show-Notice([string]$Title, [string]$Message, [string]$Kind='Info') {
-    $notify.ShowBalloonTip(3500,$Title,$Message,[System.Windows.Forms.ToolTipIcon]$Kind)
-}
-
 function Publish-View {
     $icon = $Icons["$($View.Pair)-$($View.RemoteIcon)"]
     $Ui.Logo = $icon
@@ -405,7 +361,7 @@ function Request-Probe {
     $script:NextPoll = [datetime]::MinValue
 }
 
-function Invoke-ServiceChange([string]$Command) {
+function Invoke-ServiceChange([string]$Command, [switch]$Recover) {
     $dc = $Command.StartsWith('dc')
     $verb = $Command -replace '^(dc|group)',''
     if (($dc -and $View.RemoteOperation) -or (-not $dc -and $View.Operation)) { return }
@@ -416,7 +372,6 @@ function Invoke-ServiceChange([string]$Command) {
             $script:DcSuppressAuto = $verb -eq 'Stop'
             if ($verb -ne 'Start' -and -not (Stop-DesktopCommander)) { throw 'Remote stop failed' }
             if ($verb -ne 'Stop') {
-                $script:DcStartAttempts++
                 $script:DcLastAttempt = Get-Date
                 if (-not (Start-DesktopCommander)) { throw 'Remote start failed' }
             }
@@ -426,9 +381,8 @@ function Invoke-ServiceChange([string]$Command) {
         } else {
             $script:SuppressAuto = $verb -eq 'Stop'
             if ($verb -eq 'Start') {
-                $script:StartAttempts++
                 $script:LastAttempt = Get-Date
-                $ok = Start-GemLatch
+                $ok = Start-GemLatch -Recover:$Recover
             } else { $ok = Stop-GemLatch }
             if ($ok) {
                 $View.Operation = $verb.ToLowerInvariant()
@@ -473,6 +427,23 @@ function Update-Jobs {
     }
 }
 
+# Require two missing observations. Brief network failures and a live process
+# with inconclusive health are not evidence of an exit. Reset only after 1 min.
+function Test-Recovery($State,[bool]$Missing,[bool]$Online,[datetime]$Now) {
+    if ($Online) {
+        if (!$State.Since) { $State.Since=$Now }
+        if (($Now-$State.Since).TotalSeconds -ge 60) { $State.Attempts=0; $State.Next=$null }
+    } else { $State.Since=$null }
+    if (!$Missing) { $State.Misses=0; return $false }
+    $State.Misses++
+    if ($State.Misses -lt 2 -or ($State.Next -and $Now -lt $State.Next)) { return $false }
+    $State.Misses=0
+    $delay = @(15,30,60,120,240,900)[[Math]::Min(5,[int]$State.Attempts)]
+    $State.Next=$Now.AddSeconds($delay)
+    $State.Attempts=[Math]::Min(5,1+[int]$State.Attempts)
+    return $true
+}
+
 function Receive-Probe($Result) {
     Set-ProbeView $Result
     if ($View.Operation -eq 'stop') {
@@ -497,15 +468,17 @@ function Receive-Probe($Result) {
         }
         $script:Previous = $state
     }
-    if ($View.Gateway -eq 'online') { $script:StartAttempts=0 }
-    if ($View.Remote -eq 'online') { $script:DcStartAttempts=0 }
-    if ($script:Confirming) { return }
-    if ($View.Gateway -in 'off','error' -and -not $View.Operation -and $Cfg.AutoStart -and
-        -not $SuppressAuto -and $StartAttempts -lt 5 -and ((Get-Date)-$LastAttempt).TotalSeconds -ge 45) {
-        Invoke-ServiceChange 'groupStart'
+    if ($script:Confirming -or $script:Installing) { return }
+    $now=Get-Date
+    $missing=$View.Gateway -eq 'off' -or ($View.Gateway -eq 'online' -and $View.Tunnel -eq 'off')
+    $healthy=$View.Gateway -eq 'online' -and $View.Tunnel -eq 'online'
+    if (!$View.Operation -and $Cfg.AutoStart -and !$SuppressAuto -and
+        (Test-Recovery $PairRetry $missing $healthy $now) -and ($now-$LastAttempt).TotalSeconds -ge 10) {
+        Invoke-ServiceChange 'groupStart' -Recover
     }
-    if ($View.Remote -eq 'off' -and -not $View.RemoteOperation -and $Cfg.DesktopCommanderAutoStart -and
-        -not $DcSuppressAuto -and $DcStartAttempts -lt 5 -and ((Get-Date)-$DcLastAttempt).TotalSeconds -ge 45) {
+    if (!$View.RemoteOperation -and $Cfg.DesktopCommanderAutoStart -and !$DcSuppressAuto -and
+        (Test-Recovery $RemoteRetry ($View.Remote -eq 'off') ($View.Remote -eq 'online') $now) -and
+        ($now-$DcLastAttempt).TotalSeconds -ge 10) {
         Invoke-ServiceChange 'dcStart'
     }
 }
@@ -575,7 +548,69 @@ function Open-LogSummary([bool]$Remote) {
     Start-Process notepad.exe ('"'+$file+'"')
 }
 
+function Start-ReleaseJob([bool]$Install) {
+    if ($script:ReleaseJob -or $script:Installing) { return }
+    $root = Split-Path -Parent (Split-Path -Parent $AppDir)
+    if ($root -ine $Cfg.RepoRoot -or !(Test-Path -LiteralPath (Join-Path $root 'gemlatch.exe') -PathType Leaf)) {
+        $View.UpdateLabel='仅支持便携版'
+        $script:NextCheck=[datetime]::MaxValue
+        Publish-View
+        return
+    }
+    $params=@{InstallRoot=$root; Action='Download'}
+    if ($Install) {
+        if ($View.Operation -or $View.Gateway -ne 'off' -or $View.Tunnel -ne 'off') {
+            Show-Notice '请先停止网关和隧道' '安装不会强行断开现有连接。' Warning
+            return
+        }
+        $script:Confirming=$true
+        try { if (!$Ui.Confirm('update')) { return } }
+        finally { $script:Confirming=$false }
+        $params.Action='Install'
+        $params.ExpectedTag=$script:ReadyTag
+    }
+    $script:NextCheck=(Get-Date).AddHours(1)
+    $script:ReleaseJob=Start-ScriptJob (Join-Path $root 'scripts\update.ps1') $params
+    $script:Installing=$Install
+    $View.UpdateBusy=$true
+    $View.UpdateLabel=if ($Install) {'正在安装…'} else {'正在检查更新…'}
+    Publish-View
+}
+
+function Update-ReleaseJob {
+    $job=$script:ReleaseJob
+    if (!$job) {
+        if ($Cfg.AutoCheckUpdates -and (Get-Date) -ge $script:NextCheck) { Start-ReleaseJob $false }
+        return
+    }
+    if (!$job.Handle.IsCompleted) { return }
+    try {
+        $release=$job.PS.EndInvoke($job.Handle) | Select-Object -Last 1
+        if (!$release -or $job.PS.HadErrors) { throw 'Update check failed.' }
+        $script:NextCheck=(Get-Date).AddHours(12)
+        $script:ReadyTag=$release.Tag
+        if ($release.Installed) {
+            $script:RestartTray=$true
+            $timer.Stop()
+            $context.ExitThread()
+        } elseif ($release.Tag) {
+            $View.UpdateLabel="安装 $($release.Tag)"
+            Show-Notice 'GemLatch 更新已下载' '请在托盘设置中确认安装。'
+        } else { $View.UpdateLabel='检查更新 · 已是最新版' }
+    } catch {
+        Write-Log 'release check or installation failed'
+        $View.UpdateLabel='重新检查更新'
+        $script:ReadyTag=''
+        if ($script:Installing) { Show-Notice '更新未完成' '请检查网络、安装目录及服务状态后重试。' Warning }
+    } finally {
+        Close-ScriptJob $job
+        $script:ReleaseJob=$null
+        $script:Installing=$View.UpdateBusy=$false
+        if (!$script:RestartTray) { Publish-View }
+    }
+}
 function Invoke-TrayCommand([string]$Command) {
+    if ($script:Installing) { return }
     switch -Regex ($Command) {
         '^(group|dc)(Start|Stop|Restart)$' {
             if (-not $Command.EndsWith('Start')) {
@@ -583,7 +618,7 @@ function Invoke-TrayCommand([string]$Command) {
                 try { if (-not $Ui.Confirm($Command)) { return } }
                 finally { $script:Confirming = $false }
             }
-            if ($Command.StartsWith('dc')) { $script:DcStartAttempts=0 } else { $script:StartAttempts=0 }
+            if ($Command.StartsWith('dc')) { $script:RemoteRetry=@{} } else { $script:PairRetry=@{} }
             Invoke-ServiceChange $Command
         }
         '^private$' {
@@ -632,6 +667,7 @@ function Invoke-TrayCommand([string]$Command) {
             $Ui.Theme=$Command
             $Ui.Prepare()
         }
+        '^update$' { Start-ReleaseJob ([bool]$script:ReadyTag) }
         '^exit$' { $timer.Stop(); $context.ExitThread() }
     }
 }
@@ -650,7 +686,7 @@ $Ui.add_ActivatePanel({
 $timer = [Windows.Forms.Timer]::new()
 $timer.Interval = 180
 $timer.add_Tick({
-    try { Update-Tray }
+    try { Update-Tray; Update-ReleaseJob }
     catch { Write-Log ('tick failed at {0}' -f $_.InvocationInfo.ScriptLineNumber) }
 })
 try {
@@ -669,4 +705,10 @@ try {
     $context.Dispose()
     $mutex.ReleaseMutex()
     $mutex.Dispose()
+}
+
+if ($script:RestartTray) {
+    Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -WorkingDirectory $AppDir -ArgumentList @(
+        '-NoProfile','-ExecutionPolicy','Bypass','-File',('"'+(Join-Path $AppDir 'gemlatch-tray.ps1')+'"'),'-AfterUpdate'
+    )
 }

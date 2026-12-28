@@ -1,0 +1,83 @@
+#requires -Version 5.1
+# Offline tests. No external network, service or user installation.
+$ErrorActionPreference='Stop'
+$repo=Split-Path -Parent $PSScriptRoot
+$root=Join-Path $repo ('.runtime\updater-'+[guid]::NewGuid().ToString('N'))
+$cache=Join-Path $root '.runtime\updates'
+[void][IO.Directory]::CreateDirectory($cache)
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -Path "$repo\scripts\ReleaseUpdate.cs" -ReferencedAssemblies System.Core,System.IO.Compression,System.Web.Extensions
+$engine=[GemLatch.ReleaseUpdate]
+function Reject([scriptblock]$run) {
+    try { & $run } catch { if ($_.Exception.GetBaseException() -isnot [IO.InvalidDataException] -and $_.Exception.GetBaseException() -isnot [IO.IOException]) {throw}; return }
+    throw 'Rejected case accepted'
+}
+function Stub([string]$Path,[string]$Ver) {
+    $name='Stub'+$Ver.Replace('.','')
+    Add-Type -TypeDefinition "class $name {static void Main(){ System.Console.WriteLine(`"gemlatch $Ver`"); }}" -OutputAssembly $Path -OutputType ConsoleApplication
+}
+function Make-Zip([string]$Extra) {
+    $buf=[IO.MemoryStream]::new()
+    $zip=[IO.Compression.ZipArchive]::new($buf,'Create',$true)
+    $files=$engine.GetField('Files',[Reflection.BindingFlags]'NonPublic,Static').GetValue($null)
+    foreach ($name in @($files)+@('allowlist.toml',$Extra)) {
+        if (!$name) { continue }
+        $item=$zip.CreateEntry("gemlatch-v1.2.4-windows-x86_64/$name")
+        $stream=$item.Open()
+        $data=if ($name -eq 'gemlatch.exe') { [IO.File]::ReadAllBytes("$root\next.exe") } else { [Text.Encoding]::ASCII.GetBytes('after') }
+        $stream.Write($data,0,$data.Length)
+        $stream.Dispose()
+    }
+    $zip.Dispose()
+    return ,$buf.ToArray()
+}
+$apply=$engine.GetMethod('Apply',[Reflection.BindingFlags]'NonPublic,Static')
+function Apply-Zip([byte[]]$Bytes) {
+    [void]$apply.Invoke($null,[object[]]@($root.psobject.BaseObject,$cache.psobject.BaseObject,'v1.2.4',$Bytes.psobject.BaseObject))
+}
+try {
+    foreach ($tag in '1.2.3','v01.2.3','v1.2.3-beta','v1.2.3+build','v1.2.3.0') {
+        Reject { $engine::ParseTag($tag) }
+    }
+    foreach ($url in 'http://release-assets.githubusercontent.com/d','https://foreign.invalid/d',
+        'https://release-assets.githubusercontent.com.evil.invalid/d','https://name@objects.githubusercontent.com/d',
+        'https://objects.githubusercontent.com:8080/d') { Reject { $engine::ValidateHop($url,$false) } }
+    Reject { $engine::ValidateHop('https://api.github.com/repos/other/gemlatch/releases/latest',$true) }
+    $asset=[GemLatch.ReleaseUpdate+Asset]::new()
+    $asset.size=2
+    $asset.digest='sha256:'+('0'*64)
+    $valid=$engine.GetMethod('Valid',[Reflection.BindingFlags]'NonPublic,Static')
+    if ($valid.Invoke($null,[object[]]@($asset,[byte[]]@(1,2)))) { throw 'Bad digest accepted' }
+    Stub "$root\gemlatch.exe" '1.2.3'
+    Stub "$root\next.exe" '1.2.4'
+    [void][IO.Directory]::CreateDirectory("$root\scripts\tray")
+    $preserve='allowlist.toml','scripts\tray\config.json','ngrok-local.yml','.runtime\secret.key','.runtime\last-workspace.txt','scripts\tray\appearance.txt'
+    foreach ($path in $preserve+@('start.bat','scripts\stop.ps1')) { [IO.File]::WriteAllText("$root\$path",'before') }
+    foreach ($bad in '../escape','scripts/start.ps1','scripts/tray/config.json','.runtime/secret.key','unknown.exe') {
+        Reject { Apply-Zip (Make-Zip $bad) }
+    }
+    $bytes=Make-Zip ''
+    $lock=[IO.File]::Open("$root\scripts\stop.ps1",'Open','Read','None')
+    try { Reject { Apply-Zip $bytes } } finally { $lock.Dispose() }
+    if ([IO.File]::ReadAllText("$root\start.bat") -ne 'before' -or (Test-Path "$root\start-delegate.bat")) { throw 'Partial swap not rolled back' }
+    [void][IO.Directory]::CreateDirectory("$cache\pending\old")
+    [IO.File]::Move("$root\start.bat","$cache\pending\old\start.bat")
+    [IO.File]::WriteAllText("$root\start.bat",'interrupted')
+    & "$repo\scripts\update.ps1" -Action Repair -InstallRoot $root
+    if ([IO.File]::ReadAllText("$root\start.bat") -ne 'before') { throw 'Interrupted transaction not recovered' }
+    Apply-Zip $bytes
+    if ([IO.File]::ReadAllText("$root\start.bat") -ne 'after') { throw 'Upgrade incomplete' }
+    foreach ($path in $preserve) {
+        if ([IO.File]::ReadAllText("$root\$path") -ne 'before') { throw 'Local configuration changed' }
+    }
+    Reject { Apply-Zip $bytes }
+    [IO.File]::Delete("$root\gemlatch.exe")
+    Stub "$root\gemlatch.exe" '1.2.5'
+    Reject { Apply-Zip $bytes }
+    if ($engine::BinaryVersion("$root\gemlatch.exe") -ne [version]'1.2.5') { throw 'Downgrade' }
+    Write-Output 'Updater origin, tag, hash, extraction, locked-file rollback, interruption recovery, preservation and downgrade tests passed'
+} finally {
+    if ((Split-Path -Parent $root) -eq "$repo\.runtime" -and (Split-Path -Leaf $root) -match '^updater-[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}

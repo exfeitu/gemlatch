@@ -17,7 +17,7 @@
   <img src="docs/images/demo-2-subagent-split.gif" alt="GemLatch 子代理闭环委派演示" width="820">
 </p>
 
-Windows 可使用[托盘菜单](scripts/tray/README.md)。本分支合并了[上游 v0.8.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.1)，支持多目录授权读写及 ngrok 专用配置。
+Windows 可使用[托盘菜单](scripts/tray/README.md)。首次未配置时默认授权实际程序所在目录，请解压到独立可写文件夹。详见[工作区、自动恢复和更新](scripts/tray/README.md#工作区和授权)。本分支合并了[上游 v0.8.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.1)，支持多目录授权读写及 ngrok 专用配置。
 
 ## 3 步极简上手
 
@@ -50,7 +50,7 @@ Windows 可使用[托盘菜单](scripts/tray/README.md)。本分支合并了[上
 | [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP 配置、`--concurrent` / DAG 蜂群模式、Web Lead 双主控（`@MY-Lead`）、`--attach`、退出码与弹窗 FAQ |
 | [docs/reference.md](docs/reference.md) | 架构原理、完整工具与三角色权限矩阵、`allowlist.toml`、密钥脱敏、CAS、恢复与资源策略及配套生态 |
 | [examples/README.md](examples/README.md) | 多语言 `allowlist` 模板、主 Agent 委派规则与派单脚本 |
-| [CHANGELOG.md](CHANGELOG.md) | 版本更新日志与升级说明（最新：[v0.8.2](https://github.com/exfeitu/gemlatch/releases/tag/v0.8.2)） |
+| [CHANGELOG.md](CHANGELOG.md) | 版本更新日志与升级说明（最新：[v0.8.3](https://github.com/exfeitu/gemlatch/releases/tag/v0.8.3)） |
 
 ## 开源协议
 

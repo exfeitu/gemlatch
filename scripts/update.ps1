@@ -1,0 +1,44 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [ValidateSet('Download','Install','Repair')][string]$Action='Download',
+    [string]$InstallRoot,
+    [string]$ExpectedTag
+)
+$ErrorActionPreference='Stop'
+if (!('GemLatch.ReleaseUpdate' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'ReleaseUpdate.cs') -ReferencedAssemblies System.Core,System.IO.Compression,System.Web.Extensions
+}
+if (!$InstallRoot) { $InstallRoot=Split-Path -Parent $PSScriptRoot }
+$InstallRoot=(Resolve-Path -LiteralPath $InstallRoot).ProviderPath
+$install=$Action -eq 'Install'
+$locked=$false
+$gate=[Threading.Mutex]::new($false,'Local\GemLatchGateway')
+try {
+    if ($install -or $Action -eq 'Repair') {
+        if ($install) { [void][GemLatch.ReleaseUpdate]::ParseTag($ExpectedTag) }
+        try { $locked=$gate.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
+        if (!$locked) { throw 'Gateway operation in progress.' }
+        $ledger=Join-Path $InstallRoot '.runtime\processes.json'
+        if (Test-Path -LiteralPath $ledger) {
+            $pair=[IO.File]::ReadAllText($ledger) | ConvertFrom-Json
+            foreach ($entry in $pair.Gateway,$pair.Tunnel) {
+                if ($entry -and (Get-Process -Id $entry.Id -ErrorAction SilentlyContinue)) { throw 'Stop the managed pair first.' }
+            }
+        }
+        $exe=Join-Path $InstallRoot 'gemlatch.exe'
+        if (Get-Process -Name gemlatch -ErrorAction SilentlyContinue | Where-Object { !$_.Path -or $_.Path -eq $exe }) { throw 'Gateway still active.' }
+    }
+    if ($Action -eq 'Repair') {
+        [GemLatch.ReleaseUpdate]::Repair($InstallRoot)
+        return
+    }
+    $client=[GemLatch.ReleaseUpdate]::new()
+    $tag=$client.Run($InstallRoot,$install,$ExpectedTag)
+    [pscustomobject]@{Tag=$tag;Installed=$install;Routes=$client.Routes.ToArray()}
+} catch {
+    throw 'GemLatch update failed. Check service state, network and package integrity.'
+} finally {
+    if ($locked) { $gate.ReleaseMutex() }
+    $gate.Dispose()
+}

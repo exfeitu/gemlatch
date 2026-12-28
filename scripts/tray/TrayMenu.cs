@@ -13,7 +13,8 @@ namespace GemLatch {
         public string Gateway="checking", Tunnel="checking", Remote="checking", Version="", Stamp="";
         public int Port=13006, ApiPort=4040, Tools, Processes;
         public bool CanCopy, HasLog, HasTask, Login, Refreshing;
-        public string Operation="", RemoteOperation="";
+        public string Operation="", RemoteOperation="", UpdateLabel="检查更新";
+        public bool UpdateBusy;
         public string Pair {
             get {
                 if (Gateway=="error" || Tunnel=="error" || Tunnel=="lost" || (Tunnel=="online" && Gateway=="off")) return "alert";
@@ -326,6 +327,7 @@ namespace GemLatch {
             var opts=Sub("options","托盘设置");
             Add(opts,"system","跟随系统");Add(opts,"light","浅色模式");Add(opts,"dark","深色模式");
             Rule(opts);Add(opts,"login","登录时启动托盘");Add(opts,"reload","重新加载配置");
+            Rule(opts);Add(opts,"update","检查更新");
             Rule(Root);
             if(demo)Add(Root,"sample","预览 · 切换模拟状态");
             Add(Root,"exit","退出托盘").Hint="服务继续运行";
@@ -400,6 +402,8 @@ namespace GemLatch {
         }
         public void Update(Snapshot s){
             data=s;
+            rows["update"].Text=s.UpdateLabel;
+            rows["update"].Enabled=!s.UpdateBusy;
             rows["refresh"].Hint=s.Refreshing?"刷新中":s.Stamp;
             Status("gateway",s.Gateway,s.GatewayText,"127.0.0.1:"+s.Port+(s.Tools>0?"  ·  "+s.Tools+" 个工具  ·  v"+s.Version:""));
             Status("tunnel",s.Tunnel,Snapshot.Label(s.Tunnel),"ngrok 本地会话与指向网关的 HTTPS 隧道");
@@ -536,6 +540,10 @@ namespace GemLatch {
             return f;
         }
         public bool Confirm(string key){
+            if (key=="update") {
+                using(var f=Dialog(data.UpdateLabel+"？","将校验安装包并重新启动托盘。工作区、授权和密钥会保留，网关与隧道保持关闭。","安装"))
+                    return f.ShowDialog()==DialogResult.OK;
+            }
             bool dc=key.StartsWith("dc"),stop=key.EndsWith("Stop");
             string verb=stop?"停止":"重启";
             string msg=dc?"现有远程会话会中断。本地网关与公网隧道保持运行。":

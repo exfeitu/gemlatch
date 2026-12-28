@@ -83,9 +83,9 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           if [ -n "$TARGET" ]; then
-            cargo build --release --locked --target "$TARGET"
+            python scripts/build_release.py --target "$TARGET"
           else
-            cargo build --release --locked
+            python scripts/build_release.py
           fi
       - name: Verify Apple Silicon architecture
         if: matrix.platform == 'macos-aarch64'

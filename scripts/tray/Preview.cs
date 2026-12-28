@@ -78,7 +78,13 @@ static class Preview {
             ui.Attach(notify);
             Point anchor=Cursor.Position;
             ui.Root.Opened+=(s,e)=>anchor=ui.Root.Location;
+            // Demo interactions stay in the mock menu without posting real notifications.
+            Action<string> explain=text=>{
+                ui.Root.Items["sample"].Text=text;
+                ui.Root.Show(anchor);
+            };
             ui.Command+=key=>{
+                ui.Root.Items["sample"].Text="预览 · 切换模拟状态";
                 if(key=="exit"){Application.ExitThread();return;}
                 if(key=="sample")state=Sample(index=(index+1)%names.Length);
                 else if(key=="dark" || key=="light" || key=="system"){ui.Theme=key;ui.Prepare();}
@@ -90,12 +96,12 @@ static class Preview {
                     else {state.Remote=next;state.Processes=next=="off"?0:2;}
                     state.CanCopy=state.Gateway=="online" && state.Tunnel=="online";
                 }else if(key=="refresh")state.Stamp=DateTime.Now.ToString("HH:mm:ss");
-                else {notify.ShowBalloonTip(2200,"GemLatch 预览","仅模拟界面，未执行系统操作。",ToolTipIcon.Info);return;}
+                else {explain("仅预览 · 未执行操作");return;}
                 paint();
                 ui.Root.Show(anchor);
             };
             paint();notify.Visible=true;
-            ui.ActivatePanel+=()=>notify.ShowBalloonTip(2000,"GemLatch 预览","双击已识别。预览不会打开网页或文件夹。",ToolTipIcon.Info);
+            ui.ActivatePanel+=()=>explain("已识别双击 · 仅预览");
             var timer=new Timer{Interval=200};
             timer.Tick+=(s,e)=>{timer.Stop();ui.Root.Show(Cursor.Position,ToolStripDropDownDirection.AboveLeft);};
             timer.Start();Application.Run();timer.Dispose();

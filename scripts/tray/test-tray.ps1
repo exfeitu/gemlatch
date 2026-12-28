@@ -104,6 +104,8 @@ $AppDir=$dir
 $probeWorker=[powershell]::Create()
 $nextPoll=[datetime]::MinValue
 $generation=1
+$PairRetry=@{}
+$RemoteRetry=@{}
 $LastAttempt=$DcLastAttempt=[datetime]::MinValue
 function Start-GemLatch { $script:starts++; return $true }
 function Stop-GemLatch { $script:stops++; return $true }
@@ -187,6 +189,31 @@ try {
     Receive-Probe $result
     Assert-Equal $starts 2 'auto recovery'
     Assert-Equal $dcStarts 2 'Remote auto recovery'
+    $view.Operation=''
+    $result.Gateway='online'
+    $result.Remote='online'
+    foreach ($resultState in 'connecting','lost','lost','unverified','error','online') {
+        $result.Tunnel=$resultState
+        Receive-Probe $result
+    }
+    Assert-Equal $starts 2 'network flap does not stop or restart a healthy peer'
+    $PairRetry=@{}
+    $LastAttempt=[datetime]::MinValue
+    $result.Tunnel='off'
+    Receive-Probe $result
+    Assert-Equal $starts 2 'one miss is inconclusive'
+    Receive-Probe $result
+    Assert-Equal $starts 3 'tunnel recovered separately'
+    $clock=Get-Date
+    $retry=@{}
+    $count=0
+    foreach ($sec in 0..600) {
+        if (Test-Recovery $retry $true $false $clock.AddSeconds($sec)) { $count++ }
+    }
+    Assert-Equal $count 6 'bounded retries in 10 minutes'
+    [void](Test-Recovery $retry $false $true $clock.AddSeconds(601))
+    [void](Test-Recovery $retry $false $true $clock.AddSeconds(662))
+    Assert-Equal $retry.Attempts 0 'sustained recovery resets backoff'
     $legacy = Join-Path $dir 'legacy.log'
     @('[12-20 19:00:00] state online online off','[12-20 19:00:01] start| https://example.invalid/mcp/demo','token=private','Device ready (device private)') | Set-Content $legacy
     Assert-Equal (Get-LogSummary $legacy $false) '[12-20 19:00:00] state online online off' 'legacy log filtering'

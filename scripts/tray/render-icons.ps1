@@ -1,11 +1,14 @@
 ﻿#requires -Version 5.1
-# Render the 12 existing gateway/tunnel and Desktop Commander icon pairs.
+# Build tray, application and Windows notification artwork from one SVG.
 param(
-    [string]$OutDir = $PSScriptRoot,
+    [string]$OutDir,
+    [switch]$AssetsOnly,
     [ValidateSet('system','light','dark')][string]$Theme = 'system'
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$OutDir) { $OutDir = $PSScriptRoot }
+$OutDir = [IO.Path]::GetFullPath($OutDir)
 Add-Type -AssemblyName System.Drawing, PresentationCore, WindowsBase
 
 if ($Theme -eq 'system') {
@@ -14,12 +17,54 @@ if ($Theme -eq 'system') {
     $Theme = if ($light -eq 0) { 'dark' } else { 'light' }
 }
 
-[xml]$svg = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'gemlatch.svg'))
+$source = Join-Path $PSScriptRoot 'gemlatch.svg'
+[xml]$svg = [IO.File]::ReadAllText($source)
 $viewSize = [double]($svg.svg.viewBox.Split(' ')[2])
 $GlStates = @('online', 'local', 'alert', 'offline')
 $DcStates = @('on', 'starting', 'off')
 $IcoSizes   = @(16, 20, 24, 32, 40, 48, 64, 128, 256)
 $SheetSizes = @(16, 20, 24, 32, 48, 64)
+
+# The full-color identity and the state variants always come from this SVG.
+# Version the paths so both Windows and existing installations drop stale icons.
+if ($AssetsOnly) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $fingerprint = foreach ($path in $source,$PSCommandPath) {
+            [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($path))).Replace('-','').Substring(0,16)
+        }
+    } finally { $sha.Dispose() }
+    $OutDir = Join-Path $OutDir ("icons-{0}-{1}" -f $Theme,($fingerprint -join ''))
+}
+$states = [ordered]@{}
+foreach ($gl in $GlStates) {
+    foreach ($dc in $DcStates) {
+        $states["$gl-$dc"] = Join-Path $OutDir "gemlatch-$gl-$dc.ico"
+    }
+}
+$assets = [pscustomobject]@{
+    States = $states
+    Application = $states['online-on']
+    Logo = Join-Path $OutDir 'gemlatch.png'
+    Theme = $Theme
+}
+function Get-AssetDigest {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $parts = foreach ($file in (@($states.Values) + @($assets.Logo))) {
+            [BitConverter]::ToString($hash.ComputeHash([IO.File]::ReadAllBytes($file)))
+        }
+        return ($parts -join '|')
+    } finally { $hash.Dispose() }
+}
+if ($AssetsOnly) {
+    $stamp = Join-Path $OutDir 'icons.sha256'
+    try {
+        if ([IO.File]::Exists($stamp) -and [IO.File]::ReadAllText($stamp) -ceq (Get-AssetDigest)) {
+            return $assets
+        }
+    } catch [IO.IOException] { } # A missing or interrupted cache is rebuilt below.
+}
 
 # The SVG path syntax is also supported by WPF. Keep both service layers
 # independent, including amber transitions and the red gateway alert.
@@ -90,6 +135,11 @@ function Write-Ico {
         $bmp.Dispose(); $ms.Dispose()
     }
 
+    # The notification PNG is byte-for-byte the 128 px application icon frame.
+    if ($Path -eq $assets.Application) {
+        $logo = $entries | Where-Object Size -EQ 128
+        [IO.File]::WriteAllBytes($assets.Logo, $logo.Data)
+    }
     $fs = [System.IO.File]::Create($Path)
     $bw = [System.IO.BinaryWriter]::new($fs)
     $bw.Write([UInt16]0); $bw.Write([UInt16]1); $bw.Write([UInt16]$entries.Count)
@@ -178,14 +228,15 @@ function New-ZoomSheet {
     $bmp.Dispose()
 }
 
-if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
-
-# 生成全部 12 组合：gemlatch-<gl>-<dc>.ico
+[void][IO.Directory]::CreateDirectory($OutDir)
 foreach ($gl in $GlStates) {
     foreach ($dc in $DcStates) {
-        $fileName = "gemlatch-{0}-{1}.ico" -f $gl, $dc
-        Write-Ico -Path (Join-Path $OutDir $fileName) -Gl $gl -Dc $dc -Sizes $IcoSizes
+        Write-Ico -Path $states["$gl-$dc"] -Gl $gl -Dc $dc -Sizes $IcoSizes
     }
+}
+if ($AssetsOnly) {
+    [IO.File]::WriteAllText($stamp,(Get-AssetDigest))
+    return $assets
 }
 
 # 典型组合预览

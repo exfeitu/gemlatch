@@ -1,5 +1,12 @@
 # Changelog / 更新说明
 
+## 0.8.3 (2026-12-28)
+
+- Windows 11 通知使用 GemLatch 名称和 20B 极光飞矢图标。托盘、预览和通知共用 SVG 图源。连接异常用文字说明，通知中隐藏私密地址。
+- 启用自动守护时，托盘连续两次确认进程缺失后才尝试恢复。ngrok 和网关可分别恢复，Remote 独立管理。短暂断网时保留仍在运行的进程，连续失败时延长重试间隔。
+- Windows 便携版优先使用明确选择和已保存的工作区。首次未配置时默认使用实际程序目录，请完整解压到独立可写的文件夹。配置失效或默认目录不安全时会停止启动。原有多目录授权继续生效。
+- 新增 Windows 托盘更新检查、下载、安装校验和失败回滚。旧版请参阅[首次升级说明](https://github.com/exfeitu/gemlatch/releases/tag/v0.8.3)。
+
 ## 0.8.2 (2026-12-26)
 
 合并 [DicSeek/gemlatch v0.8.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.1) 和本分支 v0.6.2 的改动。保留代码上下文、并发委派、Web Lead、任务恢复、20B 托盘图标和 Desktop Commander Remote 独立控制。委派和 Web Lead 仍须显式开启。

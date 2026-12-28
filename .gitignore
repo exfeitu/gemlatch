@@ -13,6 +13,8 @@ Thumbs.db
 scripts/tray/config.json
 scripts/tray/appearance.txt
 scripts/tray/*.ico
+scripts/tray/.icons/
+scripts/tray/gemlatch.png
 scripts/tray/preview-*.png
 scripts/tray/icon-check.txt
 scripts/tray/last-error.txt

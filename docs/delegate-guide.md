@@ -300,7 +300,7 @@ Web Lead 模式允许日常浏览器中的 Gemini 网页端（如 `@MY-Lead`）�
 
 ```powershell
 # 启动网关时配置只读外部目录白名单（严禁写入与作为命令 cwd）
-gemlatch --root D:\path\to\your\project --enable-delegate --read-root shots=C:\Users\you\Pictures\Screenshots
+gemlatch --root D:\path\to\your\project --enable-delegate --read-root shots="$env:USERPROFILE\Pictures\Screenshots"
 
 # 派单时可重复传入 --attach（支持工作区路径、@alias/rel/path 与白名单内绝对路径）
 gemlatch delegate --prompt "分析这张 UI 截图与需求文档" --template recon --mention gemlatch --attach @shots/ui.png --attach docs/spec.pdf --format json

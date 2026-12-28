@@ -5,36 +5,16 @@ chcp 65001 >nul
 rem GemLatch Windows double-click launcher.
 rem Ships in the extraction root of the Windows release and calls scripts\start.ps1.
 
-set "RUNTIME_DIR=%~dp0.runtime"
-set "LAST_FILE=%RUNTIME_DIR%\last-workspace.txt"
 set "WORKSPACE="
-set "LAST_WS="
-set "INPUT="
-
-if exist "%LAST_FILE%" (
-    for /f "usebackq delims=" %%A in ("%LAST_FILE%") do set "LAST_WS=%%A"
-)
 
 echo ============================================
 echo   GemLatch - Gemini Web MCP Gateway Launcher
 echo ============================================
 echo.
 
-if defined LAST_WS (
-    echo 检测到上次使用的工作区:
-    echo     %LAST_WS%
-    echo.
-    echo 直接按回车复用上次工作区，或粘贴 / 拖入新的项目目录路径后回车:
-) else (
-    echo 请粘贴或拖入要暴露给 Gemini 的项目目录路径，然后回车:
-)
-set /p "INPUT="
-
-if defined INPUT (
-    set "WORKSPACE=%INPUT%"
-) else (
-    set "WORKSPACE=%LAST_WS%"
-)
+echo 直接回车使用已配置或上次的工作区，首次默认使用 gemlatch.exe 所在目录。
+echo 如需更改，请输入或拖入项目目录:
+set /p "WORKSPACE="
 
 rem 去掉路径两端可能存在的双引号（拖入目录时通常带引号）。
 if defined WORKSPACE set "WORKSPACE=%WORKSPACE:"=%"
@@ -52,13 +32,6 @@ set "WORKSPACE=%WORKSPACE:~0,-1%"
 goto strip_trailing_bs
 :after_strip_bs
 
-if not defined WORKSPACE (
-    echo.
-    echo [错误] 未提供工作区目录，已退出。
-    pause
-    exit /b 1
-)
-
 if not exist "%~dp0scripts\start.ps1" (
     echo.
     echo [错误] 找不到 scripts\start.ps1，请确认压缩包已完整解压。
@@ -68,7 +41,7 @@ if not exist "%~dp0scripts\start.ps1" (
 
 echo.
 echo 正在启动 GemLatch，工作区:
-echo     %WORKSPACE%
+if defined WORKSPACE (echo     "%WORKSPACE%") else (echo     自动选择已配置的工作区或程序目录)
 echo.
 echo 启动成功后，完整私密 MCP URL 会写入 .runtime\current-mcp-url.txt，默认不复制到剪贴板。
 echo.

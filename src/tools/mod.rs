@@ -1608,8 +1608,12 @@ impl AgentTools {
     ) -> ToolResult<Self> {
         let root = root.as_ref();
         // Fail closed before the caller can expose any tool endpoint.
-        let executor =
-            AllowlistExecutor::load_with_unrestricted(root, allowlist, cli_unrestricted_fs)?;
+        let executor = AllowlistExecutor::load_protected(
+            root,
+            allowlist,
+            cli_unrestricted_fs,
+            &protected_paths,
+        )?;
         let unrestricted = cli_unrestricted_fs || executor.allow_unrestricted_fs();
         let mut combined_read_roots = executor.extra_read_roots().to_vec();
         combined_read_roots.extend(cli_read_roots);
