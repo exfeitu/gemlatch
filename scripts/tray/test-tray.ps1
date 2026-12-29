@@ -437,6 +437,97 @@ try {
             $bmp.Dispose()
         }
     }
+    # Pinned home computer. Never contact a real tailnet in this suite.
+    Assert-Equal $ui.Root.Items['home'].Available $false 'home hidden by default'
+    $fixture=@{NodeId='node123';Address='100.64.1.1';DnsName='demo.example.ts.net';SshAlias='demo';
+        CodePath='X:\Tools\Code.exe';ProjectPath='E:\Projects';Projects='P:';Videos='V:';Output='O:'}
+    Assert-Equal (Resolve-HomeComputer $fixture).Projects 'P:' 'home config accepted'
+    foreach ($bad in @(@{Address='127.0.0.1'},@{NodeId=''},@{DnsName='demo.example.ts.net/path'},
+        @{SshAlias='-oOther'},@{CodePath='X:\Tools\cmd.exe'},@{ProjectPath='E:\..\Other'},@{Output='p:'})) {
+        $invalid=$fixture.Clone()
+        foreach ($key in $bad.Keys) { $invalid[$key]=$bad[$key] }
+        Assert-Equal (Resolve-HomeComputer $invalid) $null 'invalid home config ignored'
+    }
+    $peer=@{ID='node123';Online=$true;DNSName='demo.example.ts.net.';TailscaleIPs=@('100.64.1.1')}
+    $fake=@{BackendState='Running';Self=@{Online=$true};Peer=@{matched=$peer}}
+    $pong='pong from demo'
+    function Invoke-HomeTailscale($Arguments) {
+        if ($Arguments -eq 'status --json') { return ($fake|ConvertTo-Json -Depth 8 -Compress) }
+        if ($Arguments -eq 'ping --c 1 --timeout 3s --until-direct=false 100.64.1.1') { return $pong }
+    }
+    Assert-Equal (Get-HomeComputerState $fixture) online 'live peer reply'
+    $pong=''
+    Assert-Equal (Get-HomeComputerState $fixture) lost 'peer flagged online without reply'
+    $peer.Online=$false
+    Assert-Equal (Get-HomeComputerState $fixture) off 'peer offline'
+    $peer.ID='different'
+    Assert-Equal (Get-HomeComputerState $fixture) unknown 'ignore similar device'
+    $fake.Self.Online=$false
+    Assert-Equal (Get-HomeComputerState $fixture) local 'laptop disconnected'
+    $ui.ConfigureHome('P:','V:','O:')
+    $homeRow=$ui.Root.Items['home']
+    Assert-Equal $homeRow.Available $true 'home visible with companions'
+    foreach ($state in 'online','off','lost','unknown','local','checking') {
+        $view.HomeState=$state
+        $ui.Update($view)
+        Assert-Equal $homeRow.Hint ([GemLatch.Snapshot]::HomeLabel($state)) 'home status'
+        Assert-Equal $homeRow.Enabled $true 'home shortcuts always available'
+    }
+    $homeMenu=$homeRow.DropDown
+    $view.HomeState='online'
+    $view.HomeServices['review']='online'
+    $view.HomeServices['hapi']='blocked'
+    $view.HomeServices['ssh']='online'
+    $view.HomeServices['code']='folder'
+    $view.HomeServices['projects']='online'
+    $view.HomeServices['videos']='missing'
+    $view.HomeServices['output']='lost'
+    $ui.Update($view)
+    foreach ($example in @(@('review','页面正常'),@('hapi','需要认证'),@('ssh','免密可用'),
+        @('code','目录不可用'),@('projects','可访问'),@('videos','未映射'),@('output','不可达'))) {
+        Assert-Equal $homeMenu.Items['home:'+$example[0]].Hint $example[1] 'independent service states'
+    }
+    $view.HomeState='local'
+    $ui.Update($view)
+    Assert-Equal $homeMenu.Items['home:ssh'].Hint '本机未连接' 'stale SSH success suppressed'
+    $view.HomeState='online'
+    $ui.Update($view)
+    function Invoke-HomeProcess($exe,$Arguments,$Timeout) { return $script:fixtureReply }
+    function Test-HomeMapping($pc,$Drive) { return ($Drive -ne 'O:') }
+    $script:fixtureReply="SSH_OK"
+    Assert-Equal (Get-HomeSshState $fixture).ssh online 'authenticated SSH'
+    Assert-Equal (Get-HomeSshState $fixture).code missing 'editor missing independently'
+    $script:fixtureReply=''
+    Assert-Equal (Get-HomeSshState $fixture).ssh lost 'no login response'
+    Assert-Equal (Get-HomeDriveState $fixture 'P:') lost 'stale mapped drive'
+    $script:fixtureReply='ROOT_OK'
+    Assert-Equal (Get-HomeDriveState $fixture 'P:') online 'share responds'
+    Assert-Equal (Get-HomeDriveState $fixture 'O:') missing 'unmapped drive'
+    function Get-HomeWebState($Url,$Pattern) { if ($Url -like '*:8443/*') { return 'online' }; return 'error' }
+    $states=@{}
+    Get-HomeServiceStates $fixture $states
+    Assert-Equal $states.review online 'review reached'
+    Assert-Equal $states.hapi error 'HAPI independent of review'
+    Assert-Equal $states.ssh lost 'SSH independent of web'
+    foreach ($action in 'review','hapi','code','ssh','projects','videos','output') {
+        $homeMenu.Items["home:$action"].PerformClick()
+        Assert-Equal $script:keySeen "home:$action" 'home command routing'
+    }
+    foreach ($theme in 'light','dark') {
+        $ui.Theme=$theme
+        foreach ($dpi in 96,120,144,192,240) {
+            $ui.FixedDpi=$dpi
+            $ui.Prepare()
+            foreach ($m in @($ui.Root,$homeMenu)) {
+                $m.Size=$m.GetPreferredSize([Drawing.Size]::Empty)
+                $shot=$ui.CaptureMenu($m)
+                try { Assert-Equal ($shot.Width -gt $m.Width) $true "home $theme $dpi" }
+                finally { $shot.Dispose() }
+            }
+        }
+    }
+    $ui.ConfigureHome('','','')
+    Assert-Equal $homeRow.Available $false 'home reload cleanup'
     $ui.FixedDpi = 0
     $ui.ConfigureCompanions($null)
     Assert-Equal ($null -eq $ui.Root.Items['companionMenu']) $true 'companion reload cleanup'

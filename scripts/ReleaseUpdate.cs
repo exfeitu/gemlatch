@@ -21,6 +21,7 @@ public sealed class ReleaseUpdate {
     public System.Collections.IDictionary Progress;
     void Report(string key,object value) { if (Progress!=null) Progress[key]=value; }
     public static string Failure(Exception error) {
+        if (error is HomeMenuUnavailable) return "homemenu";
         var web=error as WebException;
         if (web!=null) {
             using (var response=web.Response as HttpWebResponse) {
@@ -197,7 +198,10 @@ public sealed class ReleaseUpdate {
         string path=Local(cache,Package(info[0])+".zip");
         if (!File.Exists(path)) return "";
         long size=new FileInfo(path).Length;
-        Require(size>0 && size<=MaxZip && info[1]=="sha256:"+Hash(File.ReadAllBytes(path)));
+        Require(size>0 && size<=MaxZip);
+        byte[] bytes=File.ReadAllBytes(path);
+        Require(info[1]=="sha256:"+Hash(bytes));
+        CheckTrayCompatibility(root,info[0],bytes);
         return info[0];
     }
     public string Run(string root, bool install, string expected) {
@@ -241,6 +245,7 @@ public sealed class ReleaseUpdate {
                 } finally { File.Delete(temp); }
             }
             Report("Percent",100);
+            CheckTrayCompatibility(root,tag,bytes);
             Remember(cache,tag,zip);
             if (install) Apply(root,cache,tag,bytes);
             return tag;
@@ -333,7 +338,34 @@ public sealed class ReleaseUpdate {
         }
         Retire(cache,pending,"rolled-back");
     }
+    sealed class HomeMenuUnavailable : NotSupportedException {}
+    // A pinned laptop may still be running an older gateway. A newer binary
+    // alone is insufficient: an older tray would silently hide the shortcuts.
+    static void CheckTrayCompatibility(string root,string tag,byte[] bytes) {
+        string file=Local(root,"scripts/tray/config.json");
+        if (!File.Exists(file)) return;
+        var config=new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file)) as IDictionary<string,object>;
+        Require(config!=null);
+        bool needed=false;
+        foreach (var pair in config) {
+            if (String.Equals(pair.Key,"HomeComputer",StringComparison.OrdinalIgnoreCase) && pair.Value!=null)
+                needed=true;
+        }
+        if (!needed) return;
+        using (var zip=new ZipArchive(new MemoryStream(bytes),ZipArchiveMode.Read)) {
+            var entry=zip.GetEntry(Package(tag)+"/scripts/tray/gemlatch-tray.ps1");
+            if (entry!=null && entry.Length<=1048576) {
+                using (var reader=new StreamReader(entry.Open())) {
+                    var head=new char[512];
+                    string text=new string(head,0,reader.ReadBlock(head,0,head.Length));
+                    if (Regex.IsMatch(text,@"(?m)^# GemLatch-Capability: HomeComputer/1\r?$")) return;
+                }
+            }
+        }
+        throw new HomeMenuUnavailable();
+    }
     static void Apply(string root,string cache,string tag,byte[] bytes) {
+        CheckTrayCompatibility(root,tag,bytes);
         string pending=Local(cache,"pending");
         Directory.CreateDirectory(pending);
         try {

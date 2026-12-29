@@ -272,3 +272,115 @@ function Get-TrayProbe($Config) {
     }
     [pscustomobject]$result
 }
+
+# Only the pinned Tailscale peer may contribute to the home indicator. Keep
+# CLI output (including other devices and private IPs) in the worker.
+function Invoke-HomeTailscale([string]$Arguments) {
+    $exe=Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    Invoke-HomeProcess $exe $Arguments 4200
+}
+
+function Invoke-HomeProcess([string]$exe,[string]$Arguments,[int]$Timeout) {
+    $proc=[Diagnostics.Process]::new()
+    try {
+        $proc.StartInfo=[Diagnostics.ProcessStartInfo]::new($exe,$Arguments)
+        $proc.StartInfo.UseShellExecute=$false
+        $proc.StartInfo.CreateNoWindow=$true
+        $proc.StartInfo.RedirectStandardOutput=$true
+        $proc.StartInfo.RedirectStandardError=$true
+        if (!$proc.Start()) { return }
+        $stdout=$proc.StandardOutput.ReadToEndAsync()
+        $stderr=$proc.StandardError.ReadToEndAsync()
+        if (!$proc.WaitForExit($Timeout)) { $proc.Kill(); return }
+        if ($stdout.Wait(500) -and $proc.ExitCode -eq 0) { return $stdout.Result }
+    } catch { return } finally { $proc.Dispose() }
+}
+
+function Get-HomeComputerState($HomeConfig) {
+    try {
+        $json=Invoke-HomeTailscale 'status --json'
+        if (!$json) { return 'unknown' }
+        $status=$json | ConvertFrom-Json -ErrorAction Stop
+        if ($status.BackendState -ne 'Running' -or !$status.Self.Online) { return 'local' }
+        $peer=@($status.Peer.PSObject.Properties.Value | Where-Object {
+            $_.ID -ceq $HomeConfig.NodeId -and $_.DNSName -and
+            $_.DNSName.TrimEnd('.') -ieq $HomeConfig.DnsName -and
+            $_.TailscaleIPs -contains $HomeConfig.Address
+        })
+        if ($peer.Count -ne 1) { return 'unknown' }
+        if ($peer[0].Online -eq $false) { return 'off' }
+        $pong=Invoke-HomeTailscale ("ping --c 1 --timeout 3s --until-direct=false "+$HomeConfig.Address)
+        if ($pong -match '(?m)^pong from ') { return 'online' }
+        return 'lost'
+    } catch { return 'unknown' }
+}
+
+function Get-HomeWebState([string]$Url,[string]$Pattern) {
+    $res=$null
+    try {
+        $req=[Net.HttpWebRequest]::Create($Url)
+        $req.Proxy=$null
+        $req.AllowAutoRedirect=$false
+        $req.Timeout=$req.ReadWriteTimeout=2200
+        $res=$req.GetResponse()
+        if ([int]$res.StatusCode -ne 200) { return 'error' }
+        $reader=[IO.StreamReader]::new($res.GetResponseStream())
+        try {
+            $buffer=New-Object char[] 16384
+            $n=$reader.ReadBlock($buffer,0,$buffer.Length)
+            if ([string]::new($buffer,0,$n) -match $Pattern) { return 'online' }
+            return 'error'
+        } finally { $reader.Dispose() }
+    } catch [Net.WebException] {
+        $res=$_.Exception.Response
+        if (!$res) { return 'lost' }
+        if ([int]$res.StatusCode -in 401,403) { return 'blocked' }
+        return 'error'
+    } catch { return 'unknown' }
+    finally { if ($res) { $res.Dispose() } }
+}
+
+function Get-HomeSshState($pc) {
+    $ssh="$env:SystemRoot\System32\OpenSSH\ssh.exe"
+    # Only the validated alias and Windows path are variable. Never prompt,
+    # change known_hosts or start the editor as part of a health check.
+    $opts='-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=4 -o ClearAllForwardings=yes -o ForwardAgent=no '
+    $cmd=' cmd.exe /d /c "echo SSH_OK & if exist '+$pc.ProjectPath+'\. echo DIR_OK"'
+    $reply=Invoke-HomeProcess $ssh ($opts+$pc.SshAlias+$cmd) 6000
+    $states=@{ssh='lost';code='lost'}
+    if ($reply -match '(?m)^SSH_OK\s*$') {
+        $states.ssh='online'
+        $states.code=if ($reply -match '(?m)^DIR_OK\s*$') { 'online' } else { 'folder' }
+    }
+    $ext=Get-ChildItem -LiteralPath "$HOME\.vscode\extensions" -Directory -Filter 'ms-vscode-remote.remote-ssh-*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^ms-vscode-remote\.remote-ssh-\d' -and [IO.File]::Exists((Join-Path $_.FullName 'package.json')) }
+    if (!$ext -or ![IO.File]::Exists($pc.CodePath)) { $states.code='missing' }
+    return $states
+}
+
+function Test-HomeMapping($pc,[string]$Drive) {
+    if ($Drive -notmatch '\A[a-z]:\z') { return $false }
+    $mapping=Get-ItemProperty -LiteralPath ('HKCU:\Network\'+$Drive[0]) -Name RemotePath -ErrorAction SilentlyContinue
+    return ($mapping -and $mapping.RemotePath -and $mapping.RemotePath.StartsWith(('\\'+$pc.Address+'\'),[StringComparison]::OrdinalIgnoreCase))
+}
+
+function Get-HomeDriveState($pc,[string]$Drive) {
+    if (!(Test-HomeMapping $pc $Drive)) { return 'missing' }
+    # Windows can block directory queries during SMB reconnect. Bound that
+    # wait in a child process and return only a constant marker.
+    $reply=Invoke-HomeProcess "$env:SystemRoot\System32\cmd.exe" ("/d /c if exist "+$Drive+"\. echo ROOT_OK") 1800
+    if ($reply -match '(?m)^ROOT_OK\s*$') { return 'online' }
+    return 'lost'
+}
+
+function Get-HomeServiceStates($pc,$States) {
+    $base='https://'+$pc.DnsName
+    $States.review=Get-HomeWebState ($base+':8443/') '(?:<title[^>]*>[^<]*File ?Browser|content="FileBrowser\b)'
+    $States.hapi=Get-HomeWebState ($base+'/') '<title[^>]*>\s*HAPI\s*</title>'
+    $remote=Get-HomeSshState $pc
+    $States.ssh=$remote.ssh
+    $States.code=$remote.code
+    foreach ($key in 'projects','videos','output') {
+        $States[$key]=Get-HomeDriveState $pc $pc.$key
+    }
+}

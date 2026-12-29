@@ -1,4 +1,5 @@
 ﻿#requires -Version 5.1
+# GemLatch-Capability: HomeComputer/1
 # GemLatch 托盘：状态监视 + 启动/停止 GemLatch（网关 + ngrok 隧道）与 Desktop Commander Remote
 # 状态来源：127.0.0.1:<Port>/health 与 ngrok 的 4040 API
 # 启停走 scripts\start.ps1 / stop.ps1，在本进程内用 runspace 跑（不拉子进程，
@@ -208,6 +209,120 @@ function New-CompanionUiConfig($Companions) {
     return $spec
 }
 
+function Resolve-HomeComputer($Raw) {
+    # An invalid optional shortcut must never prevent local services from loading.
+    if (!$Raw) { return }
+    foreach ($key in 'NodeId','Address','DnsName','SshAlias','CodePath','ProjectPath','Projects','Videos','Output') {
+        if ($Raw.$key -isnot [string]) { return }
+    }
+    $addr=$null
+    if (![Net.IPAddress]::TryParse($Raw.Address,[ref]$addr) -or $addr.ToString() -cne $Raw.Address -or
+        $Raw.Address -notmatch '^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.' -or
+        $Raw.NodeId -notmatch '\A[a-z0-9_-]+\z' -or
+        $Raw.DnsName -notmatch '\A[a-z0-9-]+(?:\.[a-z0-9-]+)+\.ts\.net\z' -or
+        $Raw.SshAlias -notmatch '\A[a-z0-9][a-z0-9_.-]*\z' -or
+        $Raw.CodePath -notmatch '\A[a-z]:\\[^":*?<>|\r\n]+\\Code\.exe\z' -or
+        $Raw.ProjectPath -notmatch '\A[a-z]:\\[\w-]+(?:\\[\w-]+)*\z') { return }
+    $letters=@($Raw.Projects,$Raw.Videos,$Raw.Output)
+    if (@($letters -notmatch '\A[a-z]:\z').Count -or @($letters | Sort-Object -Unique).Count -ne 3) { return }
+    return $Raw
+}
+
+function Reset-HomeComputer {
+    $script:HomeEpoch++
+    $script:DetailsRequested=$false
+    $script:NextDetails=[datetime]::MinValue
+    $View.HomeServices.Clear()
+    $script:NextHomeCheck=[datetime]::MinValue
+    $View.HomeState='checking'
+    $pc=$Cfg.HomeComputer
+    $Ui.ConfigureHome($pc.Projects,$pc.Videos,$pc.Output)
+}
+
+function Request-HomeServices([switch]$Force) {
+    if (!$Cfg.HomeComputer -or ($script:DetailsWorker -and $script:DetailsEpoch -eq $script:HomeEpoch) -or $script:DetailsRequested) { return }
+    if (!$Force -and (Get-Date) -lt $script:NextDetails) { return }
+    $script:DetailsRequested=$true
+    $View.HomeServices.Clear()
+    if (!$script:HomeWorker) { $script:NextHomeCheck=[datetime]::MinValue }
+    Publish-View
+}
+
+function Update-HomeServices {
+    if ($script:DetailsWorker) {
+        $done=$script:DetailsPending.IsCompleted
+        $changed=$false
+        if ($script:DetailsEpoch -eq $script:HomeEpoch -and $View.HomeState -eq 'online') {
+            foreach ($key in 'review','hapi','code','ssh','projects','videos','output') {
+                $value=$script:Details[$key]
+                if (!$value -and !$done) { continue }
+                if (!$value) { $value='unknown' }
+                if ($View.HomeServices[$key] -ne $value) {
+                    $View.HomeServices[$key]=$value
+                    $changed=$true
+                }
+            }
+        }
+        if ($done) {
+            try { $null=$script:DetailsWorker.EndInvoke($script:DetailsPending) } catch {}
+            $script:DetailsWorker.Dispose()
+            $script:DetailsWorker=$script:DetailsPending=$null
+        }
+        if ($changed) { Publish-View }
+    }
+    if (!$script:DetailsRequested -or $script:HomeWorker -or $script:DetailsWorker) { return }
+    $script:DetailsRequested=$false
+    if ($View.HomeState -ne 'online' -or !$Cfg.HomeComputer) { return }
+    $script:NextDetails=(Get-Date).AddSeconds(15)
+    $script:DetailsEpoch=$script:HomeEpoch
+    $script:Details=[hashtable]::Synchronized(@{})
+    try {
+        $script:DetailsWorker=[powershell]::Create()
+        $null=$script:DetailsWorker.AddScript('param($path,$pc,$states) . $path; Get-HomeServiceStates $pc $states').AddArgument(
+            (Join-Path $AppDir 'probe.ps1')).AddArgument($Cfg.HomeComputer).AddArgument($script:Details)
+        $script:DetailsPending=$script:DetailsWorker.BeginInvoke()
+    } catch {
+        if ($script:DetailsWorker) { $script:DetailsWorker.Dispose(); $script:DetailsWorker=$null }
+        foreach ($key in 'review','hapi','code','ssh','projects','videos','output') { $View.HomeServices[$key]='unknown' }
+        Publish-View
+    }
+}
+
+function Update-HomeComputer {
+    # A slow or sleeping peer never occupies the local health/recovery runspace.
+    if ($script:HomeWorker) {
+        if (!$script:HomePending.IsCompleted) { return }
+        $state='unknown'
+        try {
+            $result=$script:HomeWorker.EndInvoke($script:HomePending)
+            if ($result.Count -eq 1 -and $result[0] -in 'online','off','lost','local') { $state=[string]$result[0] }
+        } catch { } finally {
+            $script:HomeWorker.Dispose()
+            $script:HomeWorker=$script:HomePending=$null
+        }
+        if ($script:HomeGeneration -eq $script:HomeEpoch -and $View.HomeState -ne $state) {
+            $View.HomeState=$state
+            $script:NextDetails=[datetime]::MinValue
+            $View.HomeServices.Clear()
+            Write-Log "home $state"
+            Publish-View
+        }
+    }
+    if (!$Cfg.HomeComputer -or (Get-Date) -lt $script:NextHomeCheck) { return }
+    $script:NextHomeCheck=(Get-Date).AddSeconds(45)
+    $script:HomeGeneration=$script:HomeEpoch
+    try {
+        $script:HomeWorker=[powershell]::Create()
+        $null=$script:HomeWorker.AddScript('param($path,$pc) . $path; Get-HomeComputerState $pc').AddArgument(
+            (Join-Path $AppDir 'probe.ps1')).AddArgument($Cfg.HomeComputer)
+        $script:HomePending=$script:HomeWorker.BeginInvoke()
+    } catch {
+        if ($script:HomeWorker) { $script:HomeWorker.Dispose(); $script:HomeWorker=$null }
+        $View.HomeState='unknown'
+        Publish-View
+    }
+}
+
 function Get-Config {
     $repo = Find-RepoRoot
     if (-not $repo) { $repo = $AppDir }
@@ -226,6 +341,7 @@ function Get-Config {
         PollMs                    = 4000
     }
     $companions = $null
+    $j = $null
 
     if (Test-Path -LiteralPath $ConfigPath) {
         try {
@@ -257,6 +373,7 @@ function Get-Config {
     }
     $cfg.PollMs = [math]::Max(1000,[int]$cfg.PollMs)
     $cfg.Companions = $companions
+    $cfg.HomeComputer = Resolve-HomeComputer $j.HomeComputer
     return $cfg
 }
 
@@ -266,6 +383,7 @@ $script:View.Port = $Cfg.Port
 $script:View.ApiPort = $Cfg.NgrokApiPort
 $script:Ui = [GemLatch.TrayMenu]::new($false)
 $script:Ui.ConfigureCompanions((New-CompanionUiConfig $Cfg.Companions))
+Reset-HomeComputer
 $ThemeFile = Join-Path $AppDir 'appearance.txt'
 
 function Set-ProbeView($Result) {
@@ -291,6 +409,10 @@ function Set-ProbeView($Result) {
 
 if ($CaptureDirectory) {
     Set-ProbeView (Get-TrayProbe $Cfg)
+    if ($Cfg.HomeComputer) {
+        $View.HomeState=Get-HomeComputerState $Cfg.HomeComputer
+        if ($View.HomeState -eq 'online') { Get-HomeServiceStates $Cfg.HomeComputer $View.HomeServices }
+    }
     $captureAssets = & (Join-Path $AppDir 'render-icons.ps1') -AssetsOnly -OutDir (Join-Path $CaptureDirectory '.icons')
     $logoFile = $captureAssets.States["$($View.Pair)-$($View.RemoteIcon)"]
     if (Test-Path -LiteralPath $logoFile) { $Ui.Logo = [Drawing.Icon]::new($logoFile,48,48) }
@@ -305,6 +427,13 @@ if ($CaptureDirectory) {
             $bmp = $Ui.CaptureMenu($menu)
             $bmp.Save((Join-Path $CaptureDirectory "current-$mode-$dpi.png"),[Drawing.Imaging.ImageFormat]::Png)
             $bmp.Dispose()
+            if ($Cfg.HomeComputer) {
+                $sub=$menu.Items['home'].DropDown
+                $sub.Size=$sub.GetPreferredSize([Drawing.Size]::Empty)
+                $bmp=$Ui.CaptureMenu($sub)
+                $bmp.Save((Join-Path $CaptureDirectory "home-$mode-$dpi.png"),[Drawing.Imaging.ImageFormat]::Png)
+                $bmp.Dispose()
+            }
         }
     }
     $View.Tip
@@ -524,6 +653,7 @@ function Publish-View {
 }
 
 function Request-Probe {
+    $script:NextHomeCheck = [datetime]::MinValue
     $script:NextPoll = [datetime]::MinValue
 }
 
@@ -636,6 +766,12 @@ function Update-Incident($State,[bool]$Bad,[datetime]$Now) {
 }
 
 function Resume-Monitor([datetime]$Now) {
+    $script:HomeEpoch++
+    $script:DetailsRequested=$false
+    $script:NextDetails=[datetime]::MinValue
+    $View.HomeServices.Clear()
+    $script:NextHomeCheck=[datetime]::MinValue
+    $View.HomeState='checking'
     # Discard a probe started before sleep. Never infer a missing process
     # from elapsed wall time or destroy a still-running agent's session.
     $script:Generation++
@@ -752,7 +888,7 @@ function Get-LogSummary([string]$Path,[bool]$Remote) {
         if ($Remote) {
             $event = Get-RemoteEvent ($line -replace '^[^a-zA-Z]+','')
             if ($event) { 'Remote  ·  ' + [GemLatch.Snapshot]::Label($event) }
-        } elseif ($line -match '^\[\d\d-\d\d \d\d:\d\d:\d\d\] (?:state (?:[a-z]+ ){2}[a-z]+|tray started|config reloaded|(?:dc )?(?:start|stop) (?:launched|failed|error|aborted: missing file)|dc stop: terminated \d+/\d+ process\(es\)|companion [a-zA-Z0-9_-]+ (?:restart|task)|command [a-zA-Z0-9_:-]+ failed|monitor resumed|recovery (?:dc|group)Start|update (?:checked|failed [a-z]+)|probe failed|tick failed at \d+|login task unavailable|config parse failed)$') {
+        } elseif ($line -match '^\[\d\d-\d\d \d\d:\d\d:\d\d\] (?:state (?:[a-z]+ ){2}[a-z]+|home (?:online|off|local|lost|unknown)|tray started|config reloaded|(?:dc )?(?:start|stop) (?:launched|failed|error|aborted: missing file)|dc stop: terminated \d+/\d+ process\(es\)|companion [a-zA-Z0-9_-]+ (?:restart|task)|command [a-zA-Z0-9_:-]+ failed|monitor resumed|recovery (?:dc|group)Start|update (?:checked|failed [a-z]+)|probe failed|tick failed at \d+|login task unavailable|config parse failed)$') {
             $line
         }
     }
@@ -861,7 +997,7 @@ function Update-ReleaseJob {
         }
     } catch {
         $labels=@{proxy='代理不可用';limit='请求受限';timeout='请求超时';server='服务端异常';network='网络异常';
-            disk='文件读写失败';busy='服务占用';validation='校验失败';unknown='检查失败'}
+            disk='文件读写失败';busy='服务占用';validation='校验失败';homemenu='缺少家里电脑入口';unknown='检查失败'}
         $reason=[string]$status.Failure
         if (!$labels.ContainsKey($reason)) { $reason='unknown' }
         Write-Log "update failed $reason"
@@ -870,6 +1006,7 @@ function Update-ReleaseJob {
             $delay=@(2,10,60)[[math]::Min(2,[int]$script:CheckFailures)]
             $script:CheckFailures=[math]::Min(2,1+[int]$script:CheckFailures)
             if ($reason -in 'limit','validation','disk','busy') { $delay=60 }
+            if ($reason -eq 'homemenu') { $delay=720 }
             $script:NextCheck=(Get-Date).AddMinutes($delay)
         }
         $View.UpdateHint=$labels[$reason]
@@ -972,9 +1109,35 @@ function Invoke-CompanionCommand([string]$Action, [string]$Id) {
     }
 }
 
+function Invoke-HomeCommand([string]$Action) {
+    $pc=$Cfg.HomeComputer
+    if (!$pc) { return }
+    switch ($Action) {
+        review { Start-Process -FilePath ('https://'+$pc.DnsName+':8443/') }
+        hapi { Start-Process -FilePath ('https://'+$pc.DnsName+'/') }
+        code {
+            $uri='vscode-remote://ssh-remote+'+$pc.SshAlias+'/'+$pc.ProjectPath.Replace('\','/')
+            Start-Process -FilePath $pc.CodePath -ArgumentList @('--new-window','--folder-uri',$uri)
+        }
+        ssh {
+            Start-Process -FilePath "$env:SystemRoot\System32\OpenSSH\ssh.exe" -WindowStyle Normal -ArgumentList @('-o','BatchMode=yes',$pc.SshAlias)
+        }
+        default {
+            if ($Action -notin 'projects','videos','output') { return }
+            $drive=$pc.$Action
+            if (!(Test-HomeMapping $pc $drive)) {
+                Show-Notice '共享盘未连接' "请检查 $drive 的家用电脑映射。" Warning
+                return
+            }
+            Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList ($drive+'\')
+        }
+    }
+}
+
 function Invoke-TrayCommand([string]$Command) {
     if ($script:Installing) { return }
     switch -Regex ($Command) {
+        '^home:(review|hapi|code|ssh|projects|videos|output)$' { Invoke-HomeCommand $Matches[1] }
         '^companion:(open|restart|task|log|folder):([a-zA-Z0-9_-]+)$' {
             Invoke-CompanionCommand $Matches[1] $Matches[2]
         }
@@ -1006,7 +1169,7 @@ function Invoke-TrayCommand([string]$Command) {
         '^repo$' { Start-Process explorer.exe ('"'+$Cfg.RepoRoot+'"') }
         '^log$' { Open-LogSummary $false }
         '^dcLog$' { Open-LogSummary $true }
-        '^refresh$' { $View.Refreshing=$true; Publish-View; Request-Probe
+        '^refresh$' { $View.Refreshing=$true; Publish-View; Request-Probe; Request-HomeServices -Force
             $Ui.Root.Show($script:MenuAnchor) }
         '^reload$' {
             if ($View.Operation -or $View.RemoteOperation) { Show-Notice '正在启停服务' '请稍后重新加载配置。'; return }
@@ -1020,6 +1183,7 @@ function Invoke-TrayCommand([string]$Command) {
             $View.CanCopy=$false
             $script:Origin=''
             $Ui.ConfigureCompanions((New-CompanionUiConfig $Cfg.Companions))
+            Reset-HomeComputer
             Publish-View
             Request-Probe
             Write-Log 'config reloaded'
@@ -1063,6 +1227,7 @@ $Ui.add_Command({
 })
 $Ui.Root.add_Opened({ $script:MenuAnchor=$Ui.Root.Location })
 $Ui.add_Refresh({ Request-Probe })
+$Ui.Root.Items['home'].add_DropDownOpening({ Request-HomeServices })
 $Ui.add_ActivatePanel({
     if ($View.Tunnel -eq 'online') { Open-Panel }
     else { Start-Process explorer.exe ('"'+$Cfg.RepoRoot+'"') }
@@ -1070,7 +1235,7 @@ $Ui.add_ActivatePanel({
 $timer = [Windows.Forms.Timer]::new()
 $timer.Interval = 180
 $timer.add_Tick({
-    try { if (!$Ui.Suspended) { Update-Tray; Update-ReleaseJob } }
+    try { if (!$Ui.Suspended) { Update-Tray; Update-ReleaseJob; Update-HomeComputer; Update-HomeServices } }
     catch { Write-Log ('tick failed at {0}' -f $_.InvocationInfo.ScriptLineNumber) }
 })
 try {
@@ -1086,6 +1251,8 @@ try {
     $notify.Dispose()
     $Ui.Dispose()
     foreach ($icon in $Icons.Values) { $icon.Dispose() }
+    if ($script:HomeWorker) { $script:HomeWorker.Dispose() }
+    if ($script:DetailsWorker) { $script:DetailsWorker.Dispose() }
     $probeWorker.Dispose()
     $context.Dispose()
     $mutex.ReleaseMutex()

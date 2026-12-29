@@ -16,7 +16,7 @@ function Stub([string]$Path,[string]$Ver) {
     $name='Stub'+$Ver.Replace('.','')
     Add-Type -TypeDefinition "class $name {static void Main(){ System.Console.WriteLine(`"gemlatch $Ver`"); }}" -OutputAssembly $Path -OutputType ConsoleApplication
 }
-function Make-Zip([string]$Extra) {
+function Make-Zip([string]$Extra,[switch]$WithHome) {
     $buf=[IO.MemoryStream]::new()
     $zip=[IO.Compression.ZipArchive]::new($buf,'Create',$true)
     $files=$engine.GetField('Files',[Reflection.BindingFlags]'NonPublic,Static').GetValue($null)
@@ -25,6 +25,9 @@ function Make-Zip([string]$Extra) {
         $item=$zip.CreateEntry("gemlatch-v1.2.4-windows-x86_64/$name")
         $stream=$item.Open()
         $data=if ($name -eq 'gemlatch.exe') { [IO.File]::ReadAllBytes("$root\next.exe") } else { [Text.Encoding]::ASCII.GetBytes('after') }
+        if ($WithHome -and $name -in 'scripts/tray/gemlatch-tray.ps1','scripts/tray/TrayMenu.cs','scripts/tray/probe.ps1') {
+            $data=[IO.File]::ReadAllBytes("$repo\$name")
+        }
         $stream.Write($data,0,$data.Length)
         $stream.Dispose()
     }
@@ -53,6 +56,8 @@ try {
     [void][IO.Directory]::CreateDirectory("$root\scripts\tray")
     $preserve='allowlist.toml','scripts\tray\config.json','ngrok-local.yml','.runtime\secret.key','.runtime\last-workspace.txt','scripts\tray\appearance.txt'
     foreach ($path in $preserve+@('start.bat','scripts\stop.ps1')) { [IO.File]::WriteAllText("$root\$path",'before') }
+    $cfgPath="$root\scripts\tray\config.json"
+    [IO.File]::WriteAllText($cfgPath,'{}')
     foreach ($bad in '../escape','scripts/start.ps1','scripts/tray/config.json','.runtime/secret.key','unknown.exe') {
         Reject { Apply-Zip (Make-Zip $bad) }
     }
@@ -116,6 +121,14 @@ try {
     Start-ReleaseJob $false
     Finish-Check
     if ($ReadyTag -or $Summary -ne 'update failed validation') { throw 'Invalid update must not stay ready' }
+    $laptop='{"Custom":"fixture","HomeComputer":{"SshAlias":"demo"}}'
+    [IO.File]::WriteAllText($cfgPath,$laptop)
+    foreach ($case in @({$again.Inspect($root)},{Apply-Zip $bytes})) {
+        try { & $case; throw 'Old tray would overwrite the laptop menu' }
+        catch { if ($engine::Failure($_.Exception.GetBaseException()) -ne 'homemenu') { throw } }
+    }
+    if (Test-Path "$cache\pending") { throw 'Incompatible package started a transaction' }
+    $bytes=Make-Zip '' -WithHome
     $lock=[IO.File]::Open("$root\scripts\stop.ps1",'Open','Read','None')
     try { Reject { Apply-Zip $bytes } } finally { $lock.Dispose() }
     if ([IO.File]::ReadAllText("$root\start.bat") -ne 'before' -or (Test-Path "$root\start-delegate.bat")) { throw 'Partial swap not rolled back' }
@@ -128,7 +141,11 @@ try {
     if ($again.Inspect($root)) { throw 'Old receipt advertised after install' }
     if ([IO.File]::ReadAllText("$root\start.bat") -ne 'after') { throw 'Upgrade incomplete' }
     foreach ($path in $preserve) {
-        if ([IO.File]::ReadAllText("$root\$path") -ne 'before') { throw 'Local configuration changed' }
+        $expected=if ("$root\$path" -eq $cfgPath) { $laptop } else { 'before' }
+        if ([IO.File]::ReadAllText("$root\$path") -cne $expected) { throw 'Local configuration changed' }
+    }
+    foreach ($file in 'gemlatch-tray.ps1','TrayMenu.cs','probe.ps1') {
+        if ((Get-FileHash "$root\scripts\tray\$file").Hash -ne (Get-FileHash "$repo\scripts\tray\$file").Hash) { throw 'Home tray upgrade incomplete' }
     }
     Reject { Apply-Zip $bytes }
     [IO.File]::Delete("$root\gemlatch.exe")

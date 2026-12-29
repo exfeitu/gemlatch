@@ -30,6 +30,8 @@ namespace GemLatch {
     // The UI receives only typed status codes and safe display metadata.
     public sealed class Snapshot {
         public string Gateway="checking", Tunnel="checking", Remote="checking", Version="", Stamp="";
+        public string HomeState="checking";
+        public readonly Dictionary<string,string> HomeServices=new Dictionary<string,string>();
         public int Port=13006, ApiPort=4040, Tools, Processes;
         public bool CanCopy, HasLog, HasTask, Login, Refreshing;
         public string Operation="", RemoteOperation="", UpdateLabel="检查更新";
@@ -56,6 +58,31 @@ namespace GemLatch {
                 case "unverified": return "连接待确认";
                 case "error": return "异常";
                 default: return "检测中";
+            }
+        }
+        public static string HomeServiceLabel(string key,string state) {
+            switch(state){
+                case "online": return key=="ssh"?"免密可用":key=="code"?"环境就绪":
+                    key=="review" || key=="hapi"?"页面正常":"可访问";
+                case "missing": return key=="code"?"缺少工具":"未映射";
+                case "folder": return "目录不可用";
+                case "blocked": return "需要认证";
+                case "lost": return "不可达";
+                case "error": return "响应异常";
+                case "off": return "主机离线";
+                case "local": return "本机未连接";
+                case "checking": return "检测中";
+                default: return "待确认";
+            }
+        }
+        public static string HomeLabel(string state) {
+            switch(state) {
+                case "online": return "在线";
+                case "off": return "离线";
+                case "lost": return "暂不可达";
+                case "local": return "本机未连接";
+                case "checking": return "检测中";
+                default: return "待确认";
             }
         }
         public static string ServiceLabel(string state) {
@@ -352,6 +379,17 @@ namespace GemLatch {
             Add(Root,"gateway","GemLatch 本地网关",true);
             Add(Root,"tunnel","ngrok 公网隧道",true);
             Add(Root,"remote","Desktop Commander Remote",true);
+            var home=Sub("home","家里电脑");
+            rows["home"].Available=false;
+            Add(home,"home:review","FileBrowser 审片台");
+            Add(home,"home:hapi","HAPI (Codex)");
+            Rule(home);
+            Add(home,"home:code","VS Code 远程开发");
+            Add(home,"home:ssh","SSH 终端");
+            Rule(home);
+            Add(home,"home:projects","项目文件");
+            Add(home,"home:videos","AI 视频素材");
+            Add(home,"home:output","ComfyUI 产出");
             Rule(Root);
             Add(Root,"group","网关与隧道");
             Add(Root,"dc","Remote");
@@ -387,6 +425,14 @@ namespace GemLatch {
                 singleClick.Stop();
                 Prepare();if(Refresh!=null)Refresh();
             };
+            Prepare();
+        }
+
+        public void ConfigureHome(string projects,string videos,string output) {
+            rows["home"].Available=!String.IsNullOrEmpty(projects);
+            rows["home:projects"].Text="项目文件"+(String.IsNullOrEmpty(projects)?"":"  "+projects);
+            rows["home:videos"].Text="AI 视频素材"+(String.IsNullOrEmpty(videos)?"":"  "+videos);
+            rows["home:output"].Text="ComfyUI 产出"+(String.IsNullOrEmpty(output)?"":"  "+output);
             Prepare();
         }
 
@@ -520,14 +566,14 @@ namespace GemLatch {
                     m.SuspendLayout();
                     int width=m==Root?Math.Max(Px(306),remoteWidth+statusWidth+Px(82)):
                         m==rows["restart"].DropDown?Math.Max(Px(240),remoteWidth+Px(72)):
-                        m==rows["options"].DropDown?Px(280):Px(208);
+                        m==rows["options"].DropDown?Px(280):m==rows["home"].DropDown?Px(276):Px(208);
                     foreach(ToolStripItem item in m.Items){
                         var r=item as Row;
                         if(r==null)continue;
                         Font lf=r.Name=="remote" || r.Name=="dcRestart"?latin:body;
                         int lw=Measure(dc,r.Text,lf);
                         int hw=0;
-                        if(r.Status)hw=statusWidth;
+                        if(r.Status || r.Name.StartsWith("home:"))hw=statusWidth;
                         else if(r.Name.StartsWith("companion:task:"))hw=taskHintWidth;
                         if(!String.IsNullOrEmpty(r.Hint))hw=Math.Max(hw,Measure(dc,r.Hint,small));
                         int right=r.HasDropDownItems?Px(47):Px(20);
@@ -591,6 +637,19 @@ namespace GemLatch {
             rows["update"].AccessibleName=s.UpdateLabel+" "+s.UpdateHint;
             rows["options"].AccessibleName="托盘设置 "+s.UpdateSummary;
             rows["update"].Enabled=!s.UpdateBusy;
+            var home=s.HomeState;
+            Status("home",home=="local"?"unknown":home,Snapshot.HomeLabel(home),
+                "Tailscale 设备可达性，不代表各应用均已启动");
+            foreach(var key in new[]{"review","hapi","code","ssh","projects","videos","output"}){
+                string value;
+                if(!s.HomeServices.TryGetValue(key,out value))value="checking";
+                if(home!="online")value=home;
+                string marker=value=="missing" || value=="folder" || value=="blocked"?"error":
+                    value=="local"?"unknown":value;
+                string help=key=="code"?"检查 VS Code、Remote-SSH、免密登录及远端目录":
+                    key=="ssh"?"检查公钥免密登录":key=="review" || key=="hapi"?"检查 HTTPS 应用入口页面":"检查共享盘映射和根目录";
+                Status("home:"+key,marker,Snapshot.HomeServiceLabel(key,value),help);
+            }
             rows["refresh"].Hint=s.Refreshing?"刷新中":s.Stamp;
             Status("gateway",s.Gateway,s.GatewayText,"127.0.0.1:"+s.Port+(s.Tools>0?"  ·  "+s.Tools+" 个工具  ·  v"+s.Version:""));
             Status("tunnel",s.Tunnel,Snapshot.Label(s.Tunnel),"ngrok 本地会话与指向网关的 HTTPS 隧道");
@@ -689,7 +748,7 @@ namespace GemLatch {
                 Color fill=r.Pressed?warm:sand;
                 Box(g,Rect(5,0,w-10,h),6,fill,fill);
             }
-            if(r.Status || r.Name=="system" || r.Name=="light" || r.Name=="dark")Indicator(g,r,28,h/2f);
+            if(r.Status || r.Name=="home" || r.Name.StartsWith("home:") || r.Name=="system" || r.Name=="light" || r.Name=="dark")Indicator(g,r,28,h/2f);
             using(var pen=new Pen(quiet,1.6f*scale)){
                 if(r.HasDropDownItems){
                     int cx=Px(w-27),cy=r.Height/2;
@@ -702,7 +761,7 @@ namespace GemLatch {
             }
             Color fg=r.Enabled || r.Status?ink:dim;
             Color hintColor=r.Status || r.Enabled?quiet:dim;
-            if(r.Status && r.State!="online" && r.State!="off")
+            if((r.Status || r.Name=="home" || r.Name.StartsWith("home:")) && r.State!="online" && r.State!="off")
                 hintColor=r.State=="lost" || r.State=="error"?red:amber;
             int right=r.HasDropDownItems?47:20;
             int reserve=String.IsNullOrEmpty(r.Hint)?0:(int)Math.Ceiling(Measure(g,r.Hint,small)/scale)+10;
