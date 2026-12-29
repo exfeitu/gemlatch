@@ -118,7 +118,12 @@ pub fn resolve_error_log_target() -> Option<PathBuf> {
 }
 
 pub fn sanitize_error_text(raw: &str, max_bytes: usize) -> String {
-    let mut cleaned = DEFAULT_REDACTOR.redact(TextKind::Output, raw);
+    // This logger has no gateway session key. Remove endpoint URLs and bare
+    // MCP paths before truncation, including the separate Web Lead route.
+    static ENDPOINT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"(?i)(?:https?://|/mcp/)[^\s"'<>]+"#).unwrap());
+    let filtered = ENDPOINT.replace_all(raw, "[REDACTED]");
+    let mut cleaned = DEFAULT_REDACTOR.redact(TextKind::Output, &filtered);
     for (name, val) in env::vars() {
         let upper = name.to_ascii_uppercase();
         let trimmed = val.trim();
@@ -271,6 +276,17 @@ pub fn record_dom_error(stage: &str, err: &DomError) {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn diagnostic_messages_omit_mcp_endpoints_without_session_context() {
+        let secret = "a".repeat(43);
+        let text = format!("error https://device.invalid/mcp/{secret} and /mcp/lead/{secret}");
+        let output = sanitize_error_text(&text, 512);
+        assert!(!output.contains(&secret));
+        assert!(!output.contains("device.invalid"));
+        assert!(!output.contains("/mcp/"));
+        assert!(output.contains("error"));
+    }
 
     #[test]
     fn writes_unified_redacted_dom_error_record() {

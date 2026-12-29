@@ -166,10 +166,16 @@ if (Test-Path -LiteralPath $ThemeFile) {
 }
 
 $script:PairRetry = @{}
+$script:TunnelRetry = @{}
 $script:RemoteRetry = @{}
 $script:LastAttempt = $script:DcLastAttempt = [datetime]::MinValue
 $script:SuppressAuto = $script:DcSuppressAuto = [bool]$AfterUpdate
+$script:GuardPair=$script:GuardRemote=$null
+$script:LastTick=[datetime]::MinValue
+$script:ResumeUntil=[datetime]::MinValue
+$script:Incident=@{}
 $script:NextCheck=(Get-Date).AddSeconds(25)
+$script:CheckFailures=0
 $script:ReadyTag=''
 $script:ReleaseJob=$null
 $script:Installing=$script:RestartTray=$false
@@ -349,7 +355,14 @@ try {
     $View.Login = $Task -and $Task.State -ne 'Disabled'
 } catch { Write-Log 'login task unavailable' }
 
+function Sync-Guards {
+    # A session override never changes startup policy or adopts an idle service.
+    $View.GuardPair=!$SuppressAuto -and $(if ($null -eq $GuardPair) { $Cfg.AutoStart } else { $GuardPair })
+    $View.GuardRemote=!$DcSuppressAuto -and $(if ($null -eq $GuardRemote) { $Cfg.DesktopCommanderAutoStart } else { $GuardRemote })
+}
+
 function Publish-View {
+    Sync-Guards
     $icon = $Icons["$($View.Pair)-$($View.RemoteIcon)"]
     $Ui.Logo = $icon
     $Ui.Update($View)
@@ -382,6 +395,7 @@ function Invoke-ServiceChange([string]$Command, [switch]$Recover) {
             $script:SuppressAuto = $verb -eq 'Stop'
             if ($verb -eq 'Start') {
                 $script:LastAttempt = Get-Date
+                $script:AutomaticStart=[bool]$Recover
                 $ok = Start-GemLatch -Recover:$Recover
             } else { $ok = Stop-GemLatch }
             if ($ok) {
@@ -391,7 +405,12 @@ function Invoke-ServiceChange([string]$Command, [switch]$Recover) {
             }
         }
     } catch { Write-Log "$Command failed" }
-    if (-not $ok) { Show-Notice '操作失败' '请检查本机配置和托盘日志。' Warning }
+    if ($ok -and !$Recover -and $verb -ne 'Stop') {
+        if ($dc -and $null -eq $GuardRemote) { $script:GuardRemote=$true }
+        if (!$dc -and $null -eq $GuardPair) { $script:GuardPair=$true }
+    }
+    if ($Recover) { Write-Log "recovery $Command" }
+    elseif (-not $ok) { Show-Notice '操作失败' '请检查本机配置和托盘日志。' Warning }
     else { Show-Notice 'GemLatch' $View.Tip }
     Publish-View
     Request-Probe
@@ -421,7 +440,7 @@ function Update-Jobs {
         $script:LastAttempt = Get-Date
         if (-not $success) {
             Write-Log 'start failed'
-            Show-Notice '网关或隧道启动失败' '请检查配置、端口占用和隧道授权。' Warning
+            if (!$script:AutomaticStart) { Show-Notice '网关或隧道启动失败' '请检查配置、端口占用和隧道授权。' Warning }
         }
         Request-Probe
     }
@@ -444,6 +463,47 @@ function Test-Recovery($State,[bool]$Missing,[bool]$Online,[datetime]$Now) {
     return $true
 }
 
+# Keep the live menu immediate. Notifications follow a sustained outage,
+# not individual transitions through connecting, lost and unverified.
+function Update-Incident($State,[bool]$Bad,[datetime]$Now) {
+    if ($Bad) {
+        $State.ClearSince=$null
+        if (!$State.Since) { $State.Since=$Now }
+        if (!$State.Warned -and ($Now-$State.Since).TotalSeconds -ge 30) {
+            $State.Warned=$true
+            return 'warning'
+        }
+    } elseif ($State.Warned) {
+        if (!$State.ClearSince) { $State.ClearSince=$Now }
+        if (($Now-$State.ClearSince).TotalSeconds -ge 10) {
+            $State.Clear()
+            return 'restored'
+        }
+    } else { $State.Clear() }
+}
+
+function Resume-Monitor([datetime]$Now) {
+    # Discard a probe started before sleep. Never infer a missing process
+    # from elapsed wall time or destroy a still-running agent's session.
+    $script:Generation++
+    $script:ResumeUntil=$Now.AddSeconds(45)
+    $script:Incident=@{}
+    foreach ($retry in $PairRetry,$TunnelRetry,$RemoteRetry) {
+        if ($null -eq $retry) { continue }
+        $retry.Misses=0
+        $retry.Since=$null
+    }
+    if ($script:CheckFailures -and $script:RetryOnReconnect -and
+        $script:NextCheck -gt $Now.AddSeconds(15)) { $script:NextCheck=$Now.AddSeconds(15) }
+    $View.CanCopy=$false
+    $View.Refreshing=$true
+    $script:Origin=''
+    $View.Gateway=$View.Tunnel=$View.Remote='checking'
+    Write-Log 'monitor resumed'
+    Publish-View
+    Request-Probe
+}
+
 function Receive-Probe($Result) {
     Set-ProbeView $Result
     if ($View.Operation -eq 'stop') {
@@ -462,24 +522,34 @@ function Receive-Probe($Result) {
     $state = "$($View.Gateway) $($View.Tunnel) $($View.Remote)"
     if ($state -ne $script:Previous) {
         Write-Log "state $state"
-        if ($script:Previous -and -not $View.Operation -and -not $View.RemoteOperation) {
-            $severity = if ($state -match 'lost|error') { 'Warning' } else { 'Info' }
-            Show-Notice 'GemLatch' $View.Tip $severity
-        }
         $script:Previous = $state
     }
     if ($script:Confirming -or $script:Installing) { return }
     $now=Get-Date
-    $missing=$View.Gateway -eq 'off' -or ($View.Gateway -eq 'online' -and $View.Tunnel -eq 'off')
-    $healthy=$View.Gateway -eq 'online' -and $View.Tunnel -eq 'online'
-    if (!$View.Operation -and $Cfg.AutoStart -and !$SuppressAuto -and
-        (Test-Recovery $PairRetry $missing $healthy $now) -and ($now-$LastAttempt).TotalSeconds -ge 10) {
-        Invoke-ServiceChange 'groupStart' -Recover
+    if ($null -eq $script:Incident) { $script:Incident=@{} }
+    if (!$View.Operation -and !$View.RemoteOperation -and $now -ge $script:ResumeUntil) {
+        $bad=$state -match 'lost|error|unknown|unverified|connecting|starting' -or
+            ($View.GuardPair -and ($View.Gateway -eq 'off' -or $View.Tunnel -eq 'off')) -or
+            ($View.GuardRemote -and $View.Remote -eq 'off')
+        switch (Update-Incident $script:Incident $bad $now) {
+            'warning' { Show-Notice 'GemLatch' $View.Tip Warning }
+            'restored' { Show-Notice 'GemLatch' $View.Tip }
+        }
     }
-    if (!$View.RemoteOperation -and $Cfg.DesktopCommanderAutoStart -and !$DcSuppressAuto -and
+    # Retry the failed half independently. A flapping tunnel must not
+    # leave a newly exited gateway waiting for the tunnel's backoff.
+    if (!$View.Operation -and $View.GuardPair) {
+        $gatewayDue=Test-Recovery $PairRetry ($View.Gateway -eq 'off') ($View.Gateway -eq 'online') $now
+        $tunnelMissing=$View.Gateway -eq 'online' -and $View.Tunnel -eq 'off'
+        $tunnelDue=Test-Recovery $TunnelRetry $tunnelMissing ($View.Tunnel -eq 'online') $now
+        if (($gatewayDue -or $tunnelDue) -and ($now-$LastAttempt).TotalSeconds -ge 10) {
+            Invoke-ServiceChange 'groupStart' -Recover
+        }
+    }
+    if (!$View.RemoteOperation -and $View.GuardRemote -and
         (Test-Recovery $RemoteRetry ($View.Remote -eq 'off') ($View.Remote -eq 'online') $now) -and
         ($now-$DcLastAttempt).TotalSeconds -ge 10) {
-        Invoke-ServiceChange 'dcStart'
+        Invoke-ServiceChange 'dcStart' -Recover
     }
 }
 
@@ -487,6 +557,10 @@ $probeWorker = [powershell]::Create()
 $script:Pending = $null
 
 function Update-Tray {
+    $now=Get-Date
+    if ($Ui.TakeResume() -or ($script:LastTick -and $script:LastTick -ne [datetime]::MinValue -and
+        ($now-$script:LastTick).TotalSeconds -gt 15)) { Resume-Monitor $now }
+    $script:LastTick=$now
     Update-Jobs
     if ($script:Pending) {
         if (-not $script:Pending.IsCompleted) { return }
@@ -504,7 +578,8 @@ function Update-Tray {
         }
     }
     if ((Get-Date) -lt $script:NextPoll) { return }
-    $fast = $View.Operation -or $View.RemoteOperation -or $View.Remote -in 'connecting','starting'
+    $fast = $View.Operation -or $View.RemoteOperation -or $now -lt $script:ResumeUntil -or
+        $View.Remote -in 'connecting','starting' -or $View.Tunnel -eq 'connecting'
     $ms = if ($fast) { 1000 } else { $Cfg.PollMs }
     $script:NextPoll = (Get-Date).AddMilliseconds($ms)
     $script:ProbeGeneration = $script:Generation
@@ -524,7 +599,7 @@ function Get-LogSummary([string]$Path,[bool]$Remote) {
         if ($Remote) {
             $event = Get-RemoteEvent ($line -replace '^[^a-zA-Z]+','')
             if ($event) { 'Remote  ·  ' + [GemLatch.Snapshot]::Label($event) }
-        } elseif ($line -match '^\[\d\d-\d\d \d\d:\d\d:\d\d\] (?:state (?:[a-z]+ ){2}[a-z]+|tray started|config reloaded|(?:dc )?(?:start|stop) (?:launched|failed|error|aborted: missing file)|dc stop: terminated \d+/\d+ process\(es\)|command [a-z]+ failed|probe failed|tick failed at \d+|login task unavailable|config parse failed)$') {
+        } elseif ($line -match '^\[\d\d-\d\d \d\d:\d\d:\d\d\] (?:state (?:[a-z]+ ){2}[a-z]+|tray started|config reloaded|(?:dc )?(?:start|stop) (?:launched|failed|error|aborted: missing file)|dc stop: terminated \d+/\d+ process\(es\)|command [a-z]+ failed|monitor resumed|recovery (?:dc|group)Start|update (?:checked|failed [a-z]+)|probe failed|tick failed at \d+|login task unavailable|config parse failed)$') {
             $line
         }
     }
@@ -548,7 +623,7 @@ function Open-LogSummary([bool]$Remote) {
     Start-Process notepad.exe ('"'+$file+'"')
 }
 
-function Start-ReleaseJob([bool]$Install) {
+function Start-ReleaseJob([bool]$Install,[switch]$Inspect) {
     if ($script:ReleaseJob -or $script:Installing) { return }
     $root = Split-Path -Parent (Split-Path -Parent $AppDir)
     if ($root -ine $Cfg.RepoRoot -or !(Test-Path -LiteralPath (Join-Path $root 'gemlatch.exe') -PathType Leaf)) {
@@ -557,7 +632,9 @@ function Start-ReleaseJob([bool]$Install) {
         Publish-View
         return
     }
-    $params=@{InstallRoot=$root; Action='Download'}
+    $progressState=[hashtable]::Synchronized(@{})
+    $params=@{InstallRoot=$root; Action='Download'; ProgressState=$progressState}
+    if ($Inspect) { $params.Action='Inspect' }
     if ($Install) {
         if ($View.Operation -or $View.Gateway -ne 'off' -or $View.Tunnel -ne 'off') {
             Show-Notice '请先停止网关和隧道' '安装不会强行断开现有连接。' Warning
@@ -569,11 +646,14 @@ function Start-ReleaseJob([bool]$Install) {
         $params.Action='Install'
         $params.ExpectedTag=$script:ReadyTag
     }
-    $script:NextCheck=(Get-Date).AddHours(1)
+    if (!$Inspect) { $script:NextCheck=(Get-Date).AddHours(1) }
     $script:ReleaseJob=Start-ScriptJob (Join-Path $root 'scripts\update.ps1') $params
+    $script:ReleaseJob | Add-Member NoteProperty Status $progressState
+    $script:ReleaseJob | Add-Member NoteProperty Action $params.Action
     $script:Installing=$Install
     $View.UpdateBusy=$true
-    $View.UpdateLabel=if ($Install) {'正在安装…'} else {'正在检查更新…'}
+    $View.UpdateHint=''
+    $View.UpdateLabel=if ($Inspect) {'读取本地版本…'} elseif ($Install) {'正在安装…'} else {'正在检查更新…'}
     Publish-View
 }
 
@@ -583,25 +663,72 @@ function Update-ReleaseJob {
         if ($Cfg.AutoCheckUpdates -and (Get-Date) -ge $script:NextCheck) { Start-ReleaseJob $false }
         return
     }
-    if (!$job.Handle.IsCompleted) { return }
+    $status=$job.Status
+    if ($status.Current) { $View.InstalledTag=$status.Current }
+    if (!$job.Handle.IsCompleted) {
+        if (!$script:Installing -and $status.Latest) {
+            $hint=if ($null -eq $status.Percent) { '核对清单' } elseif ($status.Percent -ge 100) { '校验中' } else { "$($status.Percent)%" }
+            if ($View.UpdateHint -ne $hint) {
+                $View.UpdateHint=$hint
+                $View.UpdateLabel="下载 $($status.Latest)"
+                $View.UpdateSummary="$($status.Latest) · $hint"
+                Publish-View
+            }
+        }
+        return
+    }
+    $inspect=$job.Action -eq 'Inspect'
     try {
         $release=$job.PS.EndInvoke($job.Handle) | Select-Object -Last 1
-        if (!$release -or $job.PS.HadErrors) { throw 'Update check failed.' }
-        $script:NextCheck=(Get-Date).AddHours(12)
-        $script:ReadyTag=$release.Tag
+        if (!$release -or $job.PS.InvocationStateInfo.State -ne 'Completed' -or $job.PS.Streams.Error.Count) { throw 'Update check failed.' }
+        if (!$inspect) {
+            $script:NextCheck=(Get-Date).AddHours(12)
+            $script:CheckFailures=0
+            Write-Log 'update checked'
+        }
+        $previousTag=$script:ReadyTag
+        $script:ReadyTag=[string]$release.Tag
+        $View.LatestTag=$script:ReadyTag
+        $View.UpdateSummary=$View.UpdateHint=''
         if ($release.Installed) {
             $script:RestartTray=$true
             $timer.Stop()
             $context.ExitThread()
         } elseif ($release.Tag) {
             $View.UpdateLabel="安装 $($release.Tag)"
-            Show-Notice 'GemLatch 更新已下载' '请在托盘设置中确认安装。'
-        } else { $View.UpdateLabel='检查更新 · 已是最新版' }
+            $View.UpdateHint='已下载'
+            $View.UpdateSummary="$($release.Tag) 已下载"
+            if (!$inspect -and $previousTag -ne $release.Tag) {
+                Show-Notice 'GemLatch 更新已下载' '请在托盘设置中确认安装。'
+            }
+        } else {
+            $View.UpdateLabel='检查更新'
+            if ($inspect -and $status.Pending) { $View.UpdateSummary=$View.UpdateHint='缓存待核验' }
+            elseif (!$inspect) { $View.UpdateHint='已是最新版' }
+        }
     } catch {
-        Write-Log 'release check or installation failed'
-        $View.UpdateLabel='重新检查更新'
-        $script:ReadyTag=''
-        if ($script:Installing) { Show-Notice '更新未完成' '请检查网络、安装目录及服务状态后重试。' Warning }
+        $labels=@{proxy='代理不可用';limit='请求受限';timeout='请求超时';server='服务端异常';network='网络异常';
+            disk='文件读写失败';busy='服务占用';validation='校验失败';unknown='检查失败'}
+        $reason=[string]$status.Failure
+        if (!$labels.ContainsKey($reason)) { $reason='unknown' }
+        Write-Log "update failed $reason"
+        if (!$inspect) {
+            $script:RetryOnReconnect=$reason -in 'network','timeout','proxy'
+            $delay=@(2,10,60)[[math]::Min(2,[int]$script:CheckFailures)]
+            $script:CheckFailures=[math]::Min(2,1+[int]$script:CheckFailures)
+            if ($reason -in 'limit','validation','disk','busy') { $delay=60 }
+            $script:NextCheck=(Get-Date).AddMinutes($delay)
+        }
+        $View.UpdateHint=$labels[$reason]
+        if ($script:ReadyTag -and $reason -in 'network','timeout','proxy','server','limit') {
+            $View.UpdateLabel="安装 $script:ReadyTag"
+            $View.UpdateSummary="$script:ReadyTag 已缓存"
+        } else {
+            $View.UpdateLabel='重新检查更新'
+            $View.UpdateSummary=$labels[$reason]
+            $script:ReadyTag=$View.LatestTag=''
+        }
+        if ($script:Installing) { Show-Notice '更新未完成' $labels[$reason] Warning }
     } finally {
         Close-ScriptJob $job
         $script:ReleaseJob=$null
@@ -618,7 +745,8 @@ function Invoke-TrayCommand([string]$Command) {
                 try { if (-not $Ui.Confirm($Command)) { return } }
                 finally { $script:Confirming = $false }
             }
-            if ($Command.StartsWith('dc')) { $script:RemoteRetry=@{} } else { $script:PairRetry=@{} }
+            $script:Incident=@{}
+            if ($Command.StartsWith('dc')) { $script:RemoteRetry=@{} } else { $script:PairRetry=@{}; $script:TunnelRetry=@{} }
             Invoke-ServiceChange $Command
         }
         '^private$' {
@@ -655,6 +783,19 @@ function Invoke-TrayCommand([string]$Command) {
             Write-Log 'config reloaded'
             Show-Notice '已重新加载配置' '正在刷新服务状态。'
         }
+        '^guardPair$' {
+            $script:GuardPair=!$View.GuardPair
+            if ($GuardPair) { $script:SuppressAuto=$false }
+            $script:PairRetry=@{}
+            $script:TunnelRetry=@{}
+            Publish-View
+        }
+        '^guardRemote$' {
+            $script:GuardRemote=!$View.GuardRemote
+            if ($GuardRemote) { $script:DcSuppressAuto=$false }
+            $script:RemoteRetry=@{}
+            Publish-View
+        }
         '^login$' {
             if (-not $Task) { return }
             if ($View.Login) { $Task | Disable-ScheduledTask -ErrorAction Stop | Out-Null }
@@ -667,6 +808,7 @@ function Invoke-TrayCommand([string]$Command) {
             $Ui.Theme=$Command
             $Ui.Prepare()
         }
+        '^rescan$' { Start-ReleaseJob $false }
         '^update$' { Start-ReleaseJob ([bool]$script:ReadyTag) }
         '^exit$' { $timer.Stop(); $context.ExitThread() }
     }
@@ -686,11 +828,12 @@ $Ui.add_ActivatePanel({
 $timer = [Windows.Forms.Timer]::new()
 $timer.Interval = 180
 $timer.add_Tick({
-    try { Update-Tray; Update-ReleaseJob }
+    try { if (!$Ui.Suspended) { Update-Tray; Update-ReleaseJob } }
     catch { Write-Log ('tick failed at {0}' -f $_.InvocationInfo.ScriptLineNumber) }
 })
 try {
     Write-Log 'tray started'
+    Start-ReleaseJob $false -Inspect
     Publish-View
     Update-Tray
     $timer.Start()

@@ -4,6 +4,10 @@
 
 合并 [DicSeek/gemlatch v0.8.3](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.3) 及上游 v0.8.2 的改动。保留本分支的 20B 托盘、独立隧道配置、多目录授权和升级来源。
 
+- 新增本次会话的服务守护开关。网关、隧道和 Remote 分别退避。唤醒后主动复查，过滤短暂网络波动和重复恢复通知。Remote 结合工作进程、连接及近期设备心跳判定。
+- 托盘显示当前版本、下载进度、已缓存版本和失败类型。安装前重新检查可信发布源与摘要，保留手动确认、原子替换和失败回滚。
+- 修复启动时对 allowlist 顶层 shell 选项的就绪判断和托盘后台任务误报。网页诊断日志另外隐藏 URL 和 MCP 路径。
+
 ### 上游 0.8.3 (2026-12-29)
 
 - **Gemini Web @mentions / 应用选择 (#68, #69)** — Recognize selected Lexical mentions by their exact @name inside the editor. Plain typed text stays unconfirmed. / 修复 Lexical 编辑器中已选中应用仍报 `chip_not_confirmed` 的问题，仅接受编辑器内完整匹配的加粗 `@应用名`，普通输入仍不算选中。

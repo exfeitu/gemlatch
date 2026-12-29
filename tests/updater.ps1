@@ -57,6 +57,65 @@ try {
         Reject { Apply-Zip (Make-Zip $bad) }
     }
     $bytes=Make-Zip ''
+    $client=[GemLatch.ReleaseUpdate]::new()
+    $client.Progress=[hashtable]::Synchronized(@{})
+    if ($client.Inspect($root) -or $client.Progress.Current -ne 'v1.2.3') { throw 'Empty cache status' }
+    $archive="$cache\gemlatch-v1.2.4-windows-x86_64.zip"
+    [IO.File]::WriteAllBytes($archive,$bytes)
+    if ($client.Inspect($root) -or !$client.Progress.Pending) { throw 'Old unverified zip handling' }
+    $asset.size=$bytes.Length
+    $asset.digest='sha256:'+(Get-FileHash $archive).Hash.ToLowerInvariant()
+    $remember=$engine.GetMethod('Remember',[Reflection.BindingFlags]'NonPublic,Static')
+    [void]$remember.Invoke($null,[object[]]@($cache.psobject.BaseObject,'v1.2.4',$asset))
+    $again=[GemLatch.ReleaseUpdate]::new()
+    if ($again.Inspect($root) -ne 'v1.2.4') { throw 'Missing restart cache hint' }
+    [IO.File]::WriteAllBytes($archive,[byte[]]@(9,8,7))
+    Reject { $again.Inspect($root) }
+    [IO.File]::WriteAllBytes($archive,$bytes)
+    [IO.File]::WriteAllText("$cache\ready.txt","../bad"+[Environment]::NewLine+$asset.digest)
+    Reject { $again.Inspect($root) }
+    [void]$remember.Invoke($null,[object[]]@($cache.psobject.BaseObject,'v1.2.4',$asset))
+    foreach ($pair in @(@('Timeout','timeout'),@('ProxyNameResolutionFailure','proxy'),@('ConnectFailure','network'))) {
+        $errorCase=[Net.WebException]::new('private detail',[Net.WebExceptionStatus]$pair[0])
+        if ($engine::Failure($errorCase) -ne $pair[1]) { throw 'Incorrect network error category' }
+    }
+    if ($engine::Failure([IO.InvalidDataException]::new()) -ne 'validation') { throw 'Incorrect validation error category' }
+    # Run the real tray job in a private directory. Its only installation
+    # target is a generated stub. Failed network jobs use no network at all.
+    $AppDir="$root\scripts\tray"
+    $cfg=@{RepoRoot=$root;AutoCheckUpdates=$true}
+    $view=@{Gateway='online';Tunnel='online'}
+    $ast=[Management.Automation.Language.Parser]::ParseFile("$repo\scripts\tray\gemlatch-tray.ps1",[ref]$null,[ref]$null)
+    $ast.FindAll({param($a) $a.Name -in 'Start-ScriptJob','Close-ScriptJob','Start-ReleaseJob','Update-ReleaseJob' -and $a -is [Management.Automation.Language.FunctionDefinitionAst]},$false) |
+        ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+    function Publish-View {}
+    function Show-Notice($Title) { $script:Notice=$Title }
+    function Write-Log($Message) { $script:Summary=$Message }
+    function Finish-Check {
+        if (!$ReleaseJob.Handle.AsyncWaitHandle.WaitOne(10000)) { throw 'Job timeout' }
+        Update-ReleaseJob
+    }
+    Copy-Item "$repo\scripts\update.ps1","$repo\scripts\ReleaseUpdate.cs" "$root\scripts"
+    Start-ReleaseJob $false -Inspect
+    Finish-Check
+    if ($ReadyTag -ne 'v1.2.4' -or $view.InstalledTag -ne 'v1.2.3' -or $Notice) { throw 'Offline tray inspection' }
+    Start-ReleaseJob $true
+    if ($ReleaseJob -or !$Notice) { throw 'Live service guard failed' }
+    $stub='param($InstallRoot,$Action,$ProgressState);$ProgressState.Latest="v1.2.4";$ProgressState.Percent=65;while(!$ProgressState.Resume){Start-Sleep -Milliseconds 20};$ProgressState.Failure="timeout";throw "private"'
+    [IO.File]::WriteAllText("$root\scripts\update.ps1",$stub)
+    $NextCheck=Get-Date
+    Update-ReleaseJob
+    for ($n=0;$n -lt 200 -and !$ReleaseJob.Status.Percent;$n++) { Start-Sleep -Milliseconds 20 }
+    Update-ReleaseJob
+    $progressSeen=$View.UpdateHint
+    $ReleaseJob.Status.Resume=$true
+    Finish-Check
+    if ($progressSeen -ne '65%' -or $ReadyTag -ne 'v1.2.4' -or $Summary -ne 'update failed timeout') { throw 'Progress or cached version lost' }
+    if ([math]::Round(($NextCheck-(Get-Date)).TotalMinutes) -ne 2) { throw 'Incorrect retry delay' }
+    [IO.File]::WriteAllText("$root\scripts\update.ps1",$stub.Replace('while(!$ProgressState.Resume)','while($false)').Replace('timeout','validation'))
+    Start-ReleaseJob $false
+    Finish-Check
+    if ($ReadyTag -or $Summary -ne 'update failed validation') { throw 'Invalid update must not stay ready' }
     $lock=[IO.File]::Open("$root\scripts\stop.ps1",'Open','Read','None')
     try { Reject { Apply-Zip $bytes } } finally { $lock.Dispose() }
     if ([IO.File]::ReadAllText("$root\start.bat") -ne 'before' -or (Test-Path "$root\start-delegate.bat")) { throw 'Partial swap not rolled back' }
@@ -66,6 +125,7 @@ try {
     & "$repo\scripts\update.ps1" -Action Repair -InstallRoot $root
     if ([IO.File]::ReadAllText("$root\start.bat") -ne 'before') { throw 'Interrupted transaction not recovered' }
     Apply-Zip $bytes
+    if ($again.Inspect($root)) { throw 'Old receipt advertised after install' }
     if ([IO.File]::ReadAllText("$root\start.bat") -ne 'after') { throw 'Upgrade incomplete' }
     foreach ($path in $preserve) {
         if ([IO.File]::ReadAllText("$root\$path") -ne 'before') { throw 'Local configuration changed' }

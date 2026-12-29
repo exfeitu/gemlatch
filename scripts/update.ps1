@@ -1,9 +1,10 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Download','Install','Repair')][string]$Action='Download',
+    [ValidateSet('Download','Install','Repair','Inspect')][string]$Action='Download',
     [string]$InstallRoot,
-    [string]$ExpectedTag
+    [string]$ExpectedTag,
+    [System.Collections.IDictionary]$ProgressState
 )
 $ErrorActionPreference='Stop'
 if (!('GemLatch.ReleaseUpdate' -as [type])) {
@@ -34,10 +35,13 @@ try {
         return
     }
     $client=[GemLatch.ReleaseUpdate]::new()
-    $tag=$client.Run($InstallRoot,$install,$ExpectedTag)
+    $client.Progress=$ProgressState
+    $tag=if ($Action -eq 'Inspect') { $client.Inspect($InstallRoot) } else { $client.Run($InstallRoot,$install,$ExpectedTag) }
     [pscustomobject]@{Tag=$tag;Installed=$install;Routes=$client.Routes.ToArray()}
 } catch {
-    throw 'GemLatch update failed. Check service state, network and package integrity.'
+    $reason=if ($client) { [GemLatch.ReleaseUpdate]::Failure($_.Exception.GetBaseException()) } else { 'busy' }
+    if ($null -ne $ProgressState) { $ProgressState['Failure']=$reason }
+    throw "GemLatch update failed ($reason)."
 } finally {
     if ($locked) { $gate.ReleaseMutex() }
     $gate.Dispose()

@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using System.Net.NetworkInformation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -14,7 +15,8 @@ namespace GemLatch {
         public int Port=13006, ApiPort=4040, Tools, Processes;
         public bool CanCopy, HasLog, HasTask, Login, Refreshing;
         public string Operation="", RemoteOperation="", UpdateLabel="检查更新";
-        public bool UpdateBusy;
+        public bool UpdateBusy, GuardPair, GuardRemote;
+        public string InstalledTag="", LatestTag="", UpdateHint="", UpdateSummary="";
         public string Pair {
             get {
                 if (Gateway=="error" || Tunnel=="error" || Tunnel=="lost" || (Tunnel=="online" && Gateway=="off")) return "alert";
@@ -66,8 +68,25 @@ namespace GemLatch {
         Point anchor;
         NotifyIcon owner;
         public event Action ActivatePanel;
+        // SystemEvents runs off the UI thread. Only consume the flag on a timer tick.
+        int resumed;
+        volatile bool suspended;
+        public bool Suspended {get{return suspended;}}
+        void OnAvailability(object sender, NetworkAvailabilityEventArgs e){
+            if(e.IsAvailable)System.Threading.Interlocked.Exchange(ref resumed,1);
+        }
+        void OnPower(object sender,PowerModeChangedEventArgs e){
+            if(e.Mode==PowerModes.Suspend)suspended=true;
+            if(e.Mode==PowerModes.Resume){
+                System.Threading.Interlocked.Exchange(ref resumed,1);
+                suspended=false;
+            }
+        }
+        public bool TakeResume(){return System.Threading.Interlocked.Exchange(ref resumed,0)!=0;}
         public void Attach(NotifyIcon icon){
             if(owner!=null)throw new InvalidOperationException("Already attached");
+            SystemEvents.PowerModeChanged+=OnPower;
+            NetworkChange.NetworkAvailabilityChanged+=OnAvailability;
             owner=icon;
             icon.ContextMenuStrip=Root;
             icon.MouseDown+=TrayDown;
@@ -327,7 +346,13 @@ namespace GemLatch {
             var opts=Sub("options","托盘设置");
             Add(opts,"system","跟随系统");Add(opts,"light","浅色模式");Add(opts,"dark","深色模式");
             Rule(opts);Add(opts,"login","登录时启动托盘");Add(opts,"reload","重新加载配置");
-            Rule(opts);Add(opts,"update","检查更新");
+            Rule(opts);
+            Add(opts,"guardPair","守护网关与隧道").ToolTipText="仅本次托盘会话，手动停止后暂停守护";
+            Add(opts,"guardRemote","守护 Remote").ToolTipText="仅本次托盘会话，不更改登录启动设置";
+            Rule(opts);
+            Add(opts,"installed","当前版本").Enabled=false;
+            Add(opts,"rescan","检查更新").Available=false;
+            Add(opts,"update","检查更新");
             Rule(Root);
             if(demo)Add(Root,"sample","预览 · 切换模拟状态");
             Add(Root,"exit","退出托盘").Hint="服务继续运行";
@@ -361,7 +386,8 @@ namespace GemLatch {
             foreach(var m in menus) {
                 m.SuspendLayout();
                 int width=m==Root?Math.Max(Px(306),remoteWidth+statusWidth+Px(82)):
-                    m==rows["restart"].DropDown?Math.Max(Px(240),remoteWidth+Px(72)):Px(208);
+                    m==rows["restart"].DropDown?Math.Max(Px(240),remoteWidth+Px(72)):
+                    m==rows["options"].DropDown?Px(280):Px(208);
                 m.MinimumSize=new Size(width,0);m.BackColor=surface;m.ForeColor=ink;m.Font=body;
                 m.Padding=new Padding(0,Px(12),0,Px(12));
                 foreach(ToolStripItem item in m.Items){
@@ -382,6 +408,8 @@ namespace GemLatch {
         public void Dispose(){
             singleClick.Dispose();
             if(owner!=null){
+                SystemEvents.PowerModeChanged-=OnPower;
+                NetworkChange.NetworkAvailabilityChanged-=OnAvailability;
                 owner.MouseDown-=TrayDown;owner.MouseClick-=TrayClick;owner.MouseDoubleClick-=TrayDoubleClick;
             }
             foreach(var m in menus)m.Dispose();
@@ -402,7 +430,19 @@ namespace GemLatch {
         }
         public void Update(Snapshot s){
             data=s;
+            rows["guardPair"].Checked=s.GuardPair;
+            rows["guardRemote"].Checked=s.GuardRemote;
+            rows["guardPair"].Enabled=s.Operation=="" && (s.GuardPair || s.Gateway=="online");
+            rows["guardRemote"].Enabled=s.RemoteOperation=="" && (s.GuardRemote || s.Remote=="online");
+            foreach(var key in new[]{"guardPair","guardRemote"})
+                rows[key].Hint=rows[key].Checked?"本次已开启":"未开启";
+            rows["installed"].Hint=s.InstalledTag!=""?s.InstalledTag:(s.Version==""?"待检测":"v"+s.Version);
+            rows["options"].Hint=s.UpdateSummary;
+            rows["rescan"].Available=!s.UpdateBusy && s.LatestTag!="";
             rows["update"].Text=s.UpdateLabel;
+            rows["update"].Hint=s.UpdateHint;
+            rows["update"].AccessibleName=s.UpdateLabel+" "+s.UpdateHint;
+            rows["options"].AccessibleName="托盘设置 "+s.UpdateSummary;
             rows["update"].Enabled=!s.UpdateBusy;
             rows["refresh"].Hint=s.Refreshing?"刷新中":s.Stamp;
             Status("gateway",s.Gateway,s.GatewayText,"127.0.0.1:"+s.Port+(s.Tools>0?"  ·  "+s.Tools+" 个工具  ·  v"+s.Version:""));
@@ -486,7 +526,7 @@ namespace GemLatch {
                     pen.Color=r.Enabled?quiet:dim;
                     g.DrawLines(pen,new[]{new Point(cx-Px(2),cy-Px(3.5f)),new Point(cx+Px(1.5f),cy),new Point(cx-Px(2),cy+Px(3.5f))});
                 }
-                if(r.Name=="login" && r.Checked){
+                if((r.Name=="login" || r.Name=="guardPair" || r.Name=="guardRemote") && r.Checked){
                     g.DrawLines(pen,new[]{new Point(Px(23),Px(14)),new Point(Px(26),Px(17)),new Point(Px(33),Px(10))});
                 }
             }

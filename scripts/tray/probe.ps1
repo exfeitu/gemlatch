@@ -76,6 +76,15 @@ function Get-RemoteState($Procs, [string]$Directory) {
             if ($line.Length -lt 23 -or $line[19] -ne 'Z') { continue }
             if ($line.Substring(0,20) -lt $since) { break }
             $event = Get-RemoteEvent $line.Substring(22)
+            if ($event -eq 'online') {
+                # Device heartbeats normally arrive every five minutes. One missed
+                # beat is tolerated, but an unrelated open socket cannot renew it.
+                $stamp=[datetime]::MinValue
+                if (![datetime]::TryParseExact($line.Substring(0,20),'yyyy-MM-ddTHH:mm:ssZ',
+                    [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind,[ref]$stamp)) { return 'unverified' }
+                $age=([datetime]::UtcNow-$stamp.ToUniversalTime()).TotalSeconds
+                if ($age -gt 720 -or $age -lt -30) { return 'unverified' }
+            }
             if ($event) { return $event }
         }
     }

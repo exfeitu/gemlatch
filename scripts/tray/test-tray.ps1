@@ -36,6 +36,14 @@ foreach ($case in @(
 }
 Assert-Equal (Get-RemoteState @($worker,$worker) $dir) unverified 'ambiguous workers'
 
+$oldWorker=[pscustomobject]@{CommandLine="$command remote";CreationDate=(Get-Date).AddHours(-3)}
+foreach ($minute in -14,2,-7) {
+    $timestamp=[datetime]::UtcNow.AddMinutes($minute).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    "$timestamp  Device status set to online" | Set-Content $log -Encoding UTF8
+    $expected=if ($minute -eq -7) { 'online' } else { 'unverified' }
+    Assert-Equal (Get-RemoteState @($oldWorker) $dir) $expected "heartbeat age $minute"
+}
+
 # A single Remote session can include npx, a threadpool launcher and its worker.
 $npx = [pscustomobject]@{ProcessId=10;CommandLine='node "X:\npm\bin\npx-cli.js" --yes desktop-commander remote'}
 $launcher = [pscustomobject]@{ProcessId=20;CommandLine="$command remote";CreationDate=(Get-Date).AddMinutes(-3)}
@@ -136,6 +144,7 @@ $probeWorker=[powershell]::Create()
 $nextPoll=[datetime]::MinValue
 $generation=1
 $PairRetry=@{}
+$TunnelRetry=@{}
 $RemoteRetry=@{}
 $LastAttempt=$DcLastAttempt=[datetime]::MinValue
 function Start-GemLatch { $script:starts++; return $true }
@@ -229,12 +238,22 @@ try {
     }
     Assert-Equal $starts 2 'network flap does not stop or restart a healthy peer'
     $PairRetry=@{}
+    $TunnelRetry=@{}
     $LastAttempt=[datetime]::MinValue
     $result.Tunnel='off'
     Receive-Probe $result
     Assert-Equal $starts 2 'one miss is inconclusive'
     Receive-Probe $result
     Assert-Equal $starts 3 'tunnel recovered separately'
+    # A tunnel in backoff must not suppress a different exited service.
+    $view.Operation=''
+    $TunnelRetry.Next=(Get-Date).AddMinutes(10)
+    $LastAttempt=[datetime]::MinValue
+    $result.Gateway='off'
+    Receive-Probe $result
+    Receive-Probe $result
+    Assert-Equal $starts 4 'gateway recovery independent of tunnel cooldown'
+    $view.Operation=''
     $clock=Get-Date
     $retry=@{}
     $count=0
@@ -245,6 +264,71 @@ try {
     [void](Test-Recovery $retry $false $true $clock.AddSeconds(601))
     [void](Test-Recovery $retry $false $true $clock.AddSeconds(662))
     Assert-Equal $retry.Attempts 0 'sustained recovery resets backoff'
+    $incident=@{}
+    Assert-Equal (Update-Incident $incident $true $clock) $null 'transient hidden'
+    Assert-Equal (Update-Incident $incident $false $clock.AddSeconds(20)) $null 'silent recovery'
+    Assert-Equal (Update-Incident $incident $true $clock.AddSeconds(25)) $null 'new incident'
+    Assert-Equal (Update-Incident $incident $true $clock.AddSeconds(55)) warning 'one warning'
+    Assert-Equal (Update-Incident $incident $true $clock.AddSeconds(65)) $null 'no repeat'
+    Assert-Equal (Update-Incident $incident $false $clock.AddSeconds(70)) $null 'not stable yet'
+    Assert-Equal (Update-Incident $incident $false $clock.AddSeconds(80)) restored 'stable recovery'
+    Assert-Equal (Update-Incident $incident $false $clock.AddSeconds(90)) $null 'no repeat recovery'
+    $PairRetry.Misses=$RemoteRetry.Misses=1
+    $View.CanCopy=$true
+    $before=$Generation
+    $CheckFailures=1
+    $RetryOnReconnect=$true
+    $NextCheck=$clock.AddMinutes(15)
+    Resume-Monitor $clock
+    Assert-Equal $NextCheck $clock.AddSeconds(15) 'check again after network recovery'
+    Assert-Equal $Generation ($before+1) 'discard pre-sleep probe'
+    Assert-Equal $PairRetry.Misses 0 'no assumed outage during standby'
+    Assert-Equal $RemoteRetry.Misses 0 'no remote restart from stale observation'
+    Assert-Equal $View.CanCopy $false 'no copying stale endpoint'
+    Assert-Equal $NextPoll ([datetime]::MinValue) 'probe immediately on wake'
+    $View.Operation=$View.RemoteOperation=''
+    $View.Gateway=$View.Remote='online'
+    $Cfg.DesktopCommanderAutoStart=$false
+    $GuardRemote=$null
+    Publish-View
+    Assert-Equal $View.GuardRemote $false 'do not adopt unrelated worker'
+    Invoke-TrayCommand guardRemote
+    Assert-Equal $View.GuardRemote $true 'session-only opt in'
+    Assert-Equal $Cfg.DesktopCommanderAutoStart $false 'no config changes'
+    Invoke-TrayCommand guardRemote
+    Assert-Equal $View.GuardRemote $false 'session-only opt out'
+    $GuardRemote=$null
+    Invoke-ServiceChange dcStart
+    Assert-Equal $View.GuardRemote $true 'manual Remote start is guarded'
+    $View.RemoteOperation=''
+    Invoke-ServiceChange dcStop
+    Assert-Equal $View.GuardRemote $false 'manual stop pauses guard'
+    $View.RemoteOperation=''
+    $View.Gateway=$View.Tunnel=$View.Remote='online'
+    $View.InstalledTag='v0.8.3'
+    $View.LatestTag='v0.8.4'
+    $View.UpdateLabel='安装 v0.8.4'
+    $View.UpdateHint='已下载'
+    $View.UpdateSummary='v0.8.4 已下载'
+    Publish-View
+    $opts=$ui.Root.Items['options'].DropDown
+    Assert-Equal $opts.Items['rescan'].Available $true 'can still check with cached version'
+    Assert-Equal $opts.Items['installed'].Hint 'v0.8.3' 'installed version'
+    Assert-Equal $ui.Root.Items['options'].Hint 'v0.8.4 已下载' 'visible on first level'
+    foreach ($theme in 'dark','light') {
+        $ui.Theme=$theme
+        foreach ($dpi in 96,120,144,192,240) {
+            $ui.FixedDpi=$dpi
+            $ui.Prepare()
+            foreach ($menu in $ui.Root,$opts) {
+                $menu.Size=$menu.GetPreferredSize([Drawing.Size]::Empty)
+                $shot=$ui.CaptureMenu($menu)
+                try {
+                    Assert-Equal ($shot.Width -gt $menu.Width) $true "render $theme $dpi"
+                } finally { $shot.Dispose() }
+            }
+        }
+    }
     $legacy = Join-Path $dir 'legacy.log'
     @('[12-20 19:00:00] state online online off','[12-20 19:00:01] start| https://example.invalid/mcp/demo','token=private','Device ready (device private)') | Set-Content $legacy
     Assert-Equal (Get-LogSummary $legacy $false) '[12-20 19:00:00] state online online off' 'legacy log filtering'

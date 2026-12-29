@@ -17,6 +17,27 @@ public sealed class ReleaseUpdate {
     const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
     const int MaxZip = 64000000;
     readonly IWebProxy proxy;
+    // Only bounded status fields cross the PowerShell runspace boundary.
+    public System.Collections.IDictionary Progress;
+    void Report(string key,object value) { if (Progress!=null) Progress[key]=value; }
+    public static string Failure(Exception error) {
+        var web=error as WebException;
+        if (web!=null) {
+            using (var response=web.Response as HttpWebResponse) {
+                if (response!=null) {
+                    if ((int)response.StatusCode==407) return "proxy";
+                    if ((int)response.StatusCode==429 || response.Headers["X-RateLimit-Remaining"]=="0") return "limit";
+                    return "server";
+                }
+            }
+            if (web.Status==WebExceptionStatus.ProxyNameResolutionFailure) return "proxy";
+            if (web.Status==WebExceptionStatus.Timeout) return "timeout";
+            return "network";
+        }
+        if (error is TimeoutException) return "timeout";
+        if (error is UnauthorizedAccessException || error is IOException) return "disk";
+        return "validation";
+    }
     public readonly List<string> Routes = new List<string>();
     public ReleaseUpdate() : this(WebRequest.GetSystemWebProxy()) {}
     internal ReleaseUpdate(IWebProxy network) { proxy = network; }
@@ -45,7 +66,7 @@ public sealed class ReleaseUpdate {
         else Require(next.Host == "release-assets.githubusercontent.com" ||
                      next.Host == "objects.githubusercontent.com");
     }
-    byte[] Fetch(string source, int limit) {
+    byte[] Fetch(string source, int limit, bool package=false) {
         var uri = new Uri(source);
         bool api = source == Api;
         var clock = Stopwatch.StartNew();
@@ -75,6 +96,7 @@ public sealed class ReleaseUpdate {
                     while ((n=input.Read(buf,0,buf.Length)) > 0) {
                         Require(output.Length+n <= limit && clock.Elapsed.TotalSeconds < (limit > 2097152 ? 600 : 90));
                         output.Write(buf,0,n);
+                        if (package) Report("Percent",(int)(output.Length*100/limit));
                     }
                     return output.ToArray();
                 }
@@ -104,7 +126,9 @@ public sealed class ReleaseUpdate {
         return data.Length==asset.size && "sha256:"+Hash(data)==asset.digest;
     }
     byte[] Download(Asset asset) {
-        byte[] data = Fetch(asset.browser_download_url,asset.size);
+        bool package=asset.name.EndsWith(".zip",StringComparison.Ordinal);
+        if (package) Report("Percent",0);
+        byte[] data = Fetch(asset.browser_download_url,asset.size,package);
         Require(Valid(asset,data));
         return data;
     }
@@ -129,6 +153,53 @@ public sealed class ReleaseUpdate {
             if (Directory.Exists(journal)) Recover(root,journal);
         }
     }
+    // The local receipt is a UI hint only. Never install from it. Run always
+    // re-fetches the trusted release and manifest, including after a restart.
+    static void Remember(string cache,string tag,Asset zip) {
+        string receipt=Local(cache,"ready.txt");
+        string tmp=Local(cache,Guid.NewGuid().ToString("N")+".part");
+        try {
+            using (var fs=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write))
+            using (var writer=new StreamWriter(fs)) {
+                writer.WriteLine(tag);
+                writer.WriteLine(zip.digest);
+            }
+            if (File.Exists(receipt)) File.Replace(tmp,receipt,null); else File.Move(tmp,receipt);
+        } finally { if (File.Exists(tmp)) File.Delete(tmp); }
+    }
+    public string Inspect(string root) {
+        root=Path.GetFullPath(root);
+        Version current=BinaryVersion(Local(root,"gemlatch.exe"));
+        Report("Current","v"+current);
+        string cache=Local(root,".runtime/updates");
+        string receipt=Local(cache,"ready.txt");
+        if (!File.Exists(receipt)) {
+            // Pre-0.8.4 downloads have no receipt. Only advertise a pending
+            // check; a filename alone must never enable the install command.
+            if (Directory.Exists(cache)) {
+                foreach (var archivePath in Directory.EnumerateFiles(cache,"gemlatch-v*-windows-x86_64.zip")) {
+                    var match=Regex.Match(Path.GetFileName(archivePath),
+                        @"\Agemlatch-(v\d{1,8}\.\d{1,8}\.\d{1,8})-windows-x86_64\.zip\z");
+                    Version found;
+                    if (match.Success && Version.TryParse(match.Groups[1].Value.Substring(1),out found)
+                        && found>current && "v"+found==match.Groups[1].Value) {
+                        Report("Pending",true);
+                        break;
+                    }
+                }
+            }
+            return "";
+        }
+        Require(new FileInfo(receipt).Length<=256);
+        string[] info=File.ReadAllLines(receipt);
+        Require(info.Length==2);
+        if (ParseTag(info[0])<=current) return "";
+        string path=Local(cache,Package(info[0])+".zip");
+        if (!File.Exists(path)) return "";
+        long size=new FileInfo(path).Length;
+        Require(size>0 && size<=MaxZip && info[1]=="sha256:"+Hash(File.ReadAllBytes(path)));
+        return info[0];
+    }
     public string Run(string root, bool install, string expected) {
         root=Path.GetFullPath(root);
         string exe=Local(root,"gemlatch.exe");
@@ -141,11 +212,18 @@ public sealed class ReleaseUpdate {
                 Recover(root,journal);
             }
             Version current=BinaryVersion(exe);
+            Report("Current","v"+current);
             var json=System.Text.Encoding.UTF8.GetString(Fetch(Api,2097152));
             Release r=new JavaScriptSerializer().Deserialize<Release>(json);
             string tag=r.tag_name;
             Require(r.draft==false && r.prerelease==false && r.html_url==Releases+"tag/"+tag);
-            if (ParseTag(tag)<=current) { Require(!install); return ""; }
+            if (ParseTag(tag)<=current) {
+                Require(!install);
+                string previous=Local(cache,"ready.txt");
+                if (File.Exists(previous)) File.Delete(previous);
+                return "";
+            }
+            Report("Latest",tag);
             if (install) Require(expected==tag);
             Asset zip=Find(r,Package(tag)+".zip",MaxZip);
             Asset sums=Find(r,"SHA256SUMS.txt",65536);
@@ -162,6 +240,8 @@ public sealed class ReleaseUpdate {
                     if (File.Exists(path)) File.Replace(temp,path,null); else File.Move(temp,path);
                 } finally { File.Delete(temp); }
             }
+            Report("Percent",100);
+            Remember(cache,tag,zip);
             if (install) Apply(root,cache,tag,bytes);
             return tag;
         }
