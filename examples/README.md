@@ -12,3 +12,4 @@ The repository root [`allowlist.toml`](../allowlist.toml) is the **ready-to-use 
 | [`delegation-rule.en.md`](delegation-rule.en.md) | Host-agent delegation rule (English) | English equivalent of `delegation-rule.md` |
 | [`dispatch-delegate.ps1`](dispatch-delegate.ps1) | Single-turn dispatch wrapper (Windows) | Host-agent helper wrapping `gemlatch delegate` / `delegate-batch` (health check, workspace switch, cold-start retry) |
 | [`dispatch-delegate.sh`](dispatch-delegate.sh) | Single-turn dispatch wrapper (Linux/macOS) | Bash equivalent of `dispatch-delegate.ps1` |
+| [`tray-companions.example.json`](tray-companions.example.json) | Optional Windows tray companions config | Copy the `Companions` block into local `scripts/tray/config.json` to monitor/control local services (e.g., FileBrowser, HAPI), scheduled tasks, and folders |

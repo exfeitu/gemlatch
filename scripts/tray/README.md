@@ -32,6 +32,18 @@ powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File .\sc
 - 开启菜单时异步刷新，运行中按 `PollMs` 轮询。启停时加快刷新，用户手动停止后暂停相应服务的自动拉起。菜单前三行只读，圆点及右侧文字显示实际状态。网关与隧道一起启停，Remote 独立启停。重启操作在“重启服务”子菜单。方向键上下移动，向右展开子菜单，Esc 返回或取消确认。
 - 复制私密地址需要网关健康、ngrok 会话在线、映射匹配，且本地地址与映射同源。完整地址仅在用户点击复制时写入剪贴板。日志菜单生成最近 500 行内可辨认的脱敏事件摘要。原始日志可能含敏感信息，请勿直接分享。
 
+## 可选扩展服务与工具（Companions）
+
+如果本机还运行了其他需要统一查看状态和快速访问的本地服务（例如 `FileBrowser`、`HAPI`、定时同步任务或常用目录），可以在本机 `scripts\tray\config.json` 中按需添加可选字段 `Companions`。该配置默认关闭且不随版本更新覆盖，点击托盘设置里的“重新加载配置”即可即时生效。
+
+完整示例见 `examples\tray-companions.example.json`。支持三类纯本机项：
+
+- `Services`：仅探测 `127.0.0.1:<Port>`（`ProbeType` 为 `http` 或 `tcp`），在主菜单展示只读状态行；可选配置 `Url`（仅允许 `http://` / `https://`）、`RestartScript`（仅允许 `.ps1`）或 `RestartTasks`（计划任务名）与 `StopPortOnRestart`。
+- `Tasks`：触发本机计划任务（`TaskName`）或 `.ps1` 脚本（`Script`）；可选配置 `LogDir` / `LogFilter` / `DonePattern` 在菜单右侧显示最近完成时间并一键打开最新日志。
+- `Folders`：在扩展子菜单中添加常用本地目录快捷入口。
+
+请仅将私密域名与本机路径保存在本地 `config.json` 中，不要提交到公开仓库。
+
 ## Win11 通知和图标
 
 托盘、预览程序和通知共用 `gemlatch.svg` 的 20B 极光飞矢。托盘保留 12 种双服务状态。通知栏顶部的发送方和正文使用全彩应用图标，状态变化通过文字表达。 `render-icons.ps1` 根据系统深浅主题、图源和渲染器版本管理 `.icons` 缓存。修改图源后重新启动托盘即可，缓存缺失或损坏时自动重建。

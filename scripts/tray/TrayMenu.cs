@@ -9,6 +9,24 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 namespace GemLatch {
+    public sealed class CompanionServiceSpec {
+        public string Id="", Name="", Tooltip="", OpenLabel="", RestartLabel="";
+        public bool CanOpen, CanRestart;
+    }
+    public sealed class CompanionTaskSpec {
+        public string Id="", Label="", LogLabel="";
+        public bool HasLog;
+    }
+    public sealed class CompanionFolderSpec {
+        public string Id="", Label="";
+    }
+    public sealed class CompanionConfig {
+        public string MenuTitle="扩展服务与工具";
+        public List<CompanionServiceSpec> Services=new List<CompanionServiceSpec>();
+        public List<CompanionTaskSpec> Tasks=new List<CompanionTaskSpec>();
+        public List<CompanionFolderSpec> Folders=new List<CompanionFolderSpec>();
+    }
+
     // The UI receives only typed status codes and safe display metadata.
     public sealed class Snapshot {
         public string Gateway="checking", Tunnel="checking", Remote="checking", Version="", Stamp="";
@@ -17,6 +35,8 @@ namespace GemLatch {
         public string Operation="", RemoteOperation="", UpdateLabel="检查更新";
         public bool UpdateBusy, GuardPair, GuardRemote;
         public string InstalledTag="", LatestTag="", UpdateHint="", UpdateSummary="";
+        public Dictionary<string,string> CompanionStates=new Dictionary<string,string>();
+        public Dictionary<string,string> CompanionHints=new Dictionary<string,string>();
         public string Pair {
             get {
                 if (Gateway=="error" || Tunnel=="error" || Tunnel=="lost" || (Tunnel=="online" && Gateway=="off")) return "alert";
@@ -38,7 +58,10 @@ namespace GemLatch {
                 default: return "检测中";
             }
         }
-        public string GatewayText { get { return Gateway=="online" ? "运行正常" : Gateway=="error" ? "无响应" : Label(Gateway); } }
+        public static string ServiceLabel(string state) {
+            return state=="online" ? "运行正常" : state=="error" ? "无响应" : Label(state);
+        }
+        public string GatewayText { get { return ServiceLabel(Gateway); } }
         public string RemoteIcon { get { return Remote=="online"?"on":Remote=="off"?"off":"starting"; } }
         public string Tip { get { return "GemLatch "+GatewayText+" · ngrok "+Label(Tunnel)+"\nRemote "+Label(Remote); } }
     }
@@ -132,9 +155,9 @@ namespace GemLatch {
         sealed class Row : ToolStripMenuItem {
             readonly TrayMenu ui;
             public string Hint="",State="",ActionKey;
-            public bool Status {get{return Name=="gateway" || Name=="tunnel" || Name=="remote";}}
-            public Row(TrayMenu u,string key,string text) {
-                ui=u;Name=ActionKey=key;Text=text;AutoSize=false;AutoToolTip=false;
+            public readonly bool Status;
+            public Row(TrayMenu u,string key,string text,bool isStatus=false) {
+                ui=u;Name=ActionKey=key;Text=text;Status=isStatus;AutoSize=false;AutoToolTip=false;
                 if(Status){Enabled=false;AccessibleRole=AccessibleRole.StaticText;}
             }
             protected override void OnPaint(PaintEventArgs e){ui.PaintRow(this,e.Graphics);}
@@ -304,6 +327,10 @@ namespace GemLatch {
         public bool Dark {get;private set;}
         readonly Dictionary<string,Row> rows=new Dictionary<string,Row>();
         readonly List<Menu> menus=new List<Menu>();
+        readonly List<string> companionRowKeys=new List<string>();
+        readonly List<ToolStripItem> companionRootItems=new List<ToolStripItem>();
+        Menu companionMenu;
+        CompanionConfig companions;
         Snapshot data=new Snapshot();
         float scale;
         Font body,small,latin;
@@ -313,8 +340,8 @@ namespace GemLatch {
         int Px(float n){return (int)Math.Round(n*scale);}
         Rectangle Rect(float x,float y,float w,float h){return new Rectangle(Px(x),Px(y),Px(x+w)-Px(x),Px(y+h)-Px(y));}
         Menu NewMenu(){var menu=new Menu(this);menus.Add(menu);return menu;}
-        Row Add(ContextMenuStrip menu,string id,string text){
-            var r=new Row(this,id,text);rows.Add(id,r);menu.Items.Add(r);return r;
+        Row Add(ContextMenuStrip menu,string id,string text,bool isStatus=false){
+            var r=new Row(this,id,text,isStatus);rows.Add(id,r);menu.Items.Add(r);return r;
         }
         Menu Sub(string key,string text) {
             var m=NewMenu();Add(Root,key,text).DropDown=m;return m;
@@ -322,9 +349,9 @@ namespace GemLatch {
         static void Rule(ContextMenuStrip m){m.Items.Add(new ToolStripSeparator{AutoSize=false});}
         public TrayMenu(bool demo) {
             Root=NewMenu();
-            Add(Root,"gateway","GemLatch 本地网关");
-            Add(Root,"tunnel","ngrok 公网隧道");
-            Add(Root,"remote","Desktop Commander Remote");
+            Add(Root,"gateway","GemLatch 本地网关",true);
+            Add(Root,"tunnel","ngrok 公网隧道",true);
+            Add(Root,"remote","Desktop Commander Remote",true);
             Rule(Root);
             Add(Root,"group","网关与隧道");
             Add(Root,"dc","Remote");
@@ -363,6 +390,112 @@ namespace GemLatch {
             Prepare();
         }
 
+        public void ConfigureCompanions(CompanionConfig config) {
+            foreach(var item in companionRootItems){
+                Root.Items.Remove(item);
+                item.Dispose();
+            }
+            companionRootItems.Clear();
+            if(companionMenu!=null){
+                menus.Remove(companionMenu);
+                companionMenu.Dispose();
+                companionMenu=null;
+            }
+            foreach(var key in companionRowKeys)rows.Remove(key);
+            companionRowKeys.Clear();
+            companions=config;
+            if(config!=null){
+                int insertAt=Root.Items.IndexOf(rows["remote"])+1;
+                if(config.Services!=null){
+                    foreach(var svc in config.Services){
+                        if(svc==null || String.IsNullOrWhiteSpace(svc.Id) || String.IsNullOrWhiteSpace(svc.Name))continue;
+                        string statusKey="companion:status:"+svc.Id;
+                        if(rows.ContainsKey(statusKey))continue;
+                        var r=new Row(this,statusKey,svc.Name,true);
+                        rows.Add(statusKey,r);
+                        companionRowKeys.Add(statusKey);
+                        companionRootItems.Add(r);
+                        Root.Items.Insert(insertAt++,r);
+                    }
+                }
+                var sub=NewMenu();
+                bool anySection=false;
+                if(config.Services!=null){
+                    bool addedOpen=false;
+                    foreach(var svc in config.Services){
+                        if(svc==null || !svc.CanOpen || String.IsNullOrWhiteSpace(svc.Id))continue;
+                        string key="companion:open:"+svc.Id;
+                        if(rows.ContainsKey(key))continue;
+                        string label=String.IsNullOrWhiteSpace(svc.OpenLabel)?"打开 "+svc.Name:svc.OpenLabel;
+                        Add(sub,key,label);
+                        companionRowKeys.Add(key);
+                        addedOpen=true;
+                    }
+                    if(addedOpen)anySection=true;
+                    bool addedRestart=false;
+                    foreach(var svc in config.Services){
+                        if(svc==null || !svc.CanRestart || String.IsNullOrWhiteSpace(svc.Id))continue;
+                        string key="companion:restart:"+svc.Id;
+                        if(rows.ContainsKey(key))continue;
+                        if(!addedRestart && anySection)Rule(sub);
+                        string label=String.IsNullOrWhiteSpace(svc.RestartLabel)?"重启 "+svc.Name:svc.RestartLabel;
+                        Add(sub,key,label);
+                        companionRowKeys.Add(key);
+                        addedRestart=true;
+                    }
+                    if(addedRestart)anySection=true;
+                }
+                if(config.Tasks!=null && config.Tasks.Count>0){
+                    bool addedTask=false;
+                    foreach(var task in config.Tasks){
+                        if(task==null || String.IsNullOrWhiteSpace(task.Id) || String.IsNullOrWhiteSpace(task.Label))continue;
+                        string taskKey="companion:task:"+task.Id;
+                        if(rows.ContainsKey(taskKey))continue;
+                        if(!addedTask && anySection)Rule(sub);
+                        Add(sub,taskKey,task.Label);
+                        companionRowKeys.Add(taskKey);
+                        addedTask=true;
+                        if(task.HasLog){
+                            string logKey="companion:log:"+task.Id;
+                            if(!rows.ContainsKey(logKey)){
+                                string logLabel=String.IsNullOrWhiteSpace(task.LogLabel)?"查看 "+task.Label+" 日志":task.LogLabel;
+                                Add(sub,logKey,logLabel);
+                                companionRowKeys.Add(logKey);
+                            }
+                        }
+                    }
+                    if(addedTask)anySection=true;
+                }
+                if(config.Folders!=null && config.Folders.Count>0){
+                    bool addedFolder=false;
+                    foreach(var folder in config.Folders){
+                        if(folder==null || String.IsNullOrWhiteSpace(folder.Id) || String.IsNullOrWhiteSpace(folder.Label))continue;
+                        string folderKey="companion:folder:"+folder.Id;
+                        if(rows.ContainsKey(folderKey))continue;
+                        if(!addedFolder && anySection)Rule(sub);
+                        Add(sub,folderKey,folder.Label);
+                        companionRowKeys.Add(folderKey);
+                        addedFolder=true;
+                    }
+                }
+                if(sub.Items.Count>0){
+                    companionMenu=sub;
+                    string menuTitle=String.IsNullOrWhiteSpace(config.MenuTitle)?"扩展服务与工具":config.MenuTitle;
+                    var parentRow=new Row(this,"companionMenu",menuTitle);
+                    parentRow.DropDown=sub;
+                    rows.Add("companionMenu",parentRow);
+                    companionRowKeys.Add("companionMenu");
+                    companionRootItems.Add(parentRow);
+                    int refreshIndex=Root.Items.IndexOf(rows["refresh"]);
+                    Root.Items.Insert(refreshIndex,parentRow);
+                }else{
+                    menus.Remove(sub);
+                    sub.Dispose();
+                }
+            }
+            Prepare();
+        }
+
         public void Prepare() {
             Dark=Theme=="dark" || (Theme=="system" && Object.Equals(Registry.GetValue(
                 @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1),0));
@@ -378,23 +511,37 @@ namespace GemLatch {
                 small=Face("Microsoft YaHei UI",12);
                 latin=Face("Segoe UI",13);
             }
-            int remoteWidth,statusWidth;
+            int remoteWidth,statusWidth,taskHintWidth;
             using(var dc=Graphics.FromHwnd(IntPtr.Zero)){
                 remoteWidth=Measure(dc,rows["remote"].Text,latin);
                 statusWidth=Measure(dc,Snapshot.Label("unverified"),small);
-            }
-            foreach(var m in menus) {
-                m.SuspendLayout();
-                int width=m==Root?Math.Max(Px(306),remoteWidth+statusWidth+Px(82)):
-                    m==rows["restart"].DropDown?Math.Max(Px(240),remoteWidth+Px(72)):
-                    m==rows["options"].DropDown?Px(280):Px(208);
-                m.MinimumSize=new Size(width,0);m.BackColor=surface;m.ForeColor=ink;m.Font=body;
-                m.Padding=new Padding(0,Px(12),0,Px(12));
-                foreach(ToolStripItem item in m.Items){
-                    item.Margin=Padding.Empty;
-                    item.Size=new Size(width,Px(item is Row?28:17));
+                taskHintWidth=Measure(dc,"88:88",small);
+                foreach(var m in menus) {
+                    m.SuspendLayout();
+                    int width=m==Root?Math.Max(Px(306),remoteWidth+statusWidth+Px(82)):
+                        m==rows["restart"].DropDown?Math.Max(Px(240),remoteWidth+Px(72)):
+                        m==rows["options"].DropDown?Px(280):Px(208);
+                    foreach(ToolStripItem item in m.Items){
+                        var r=item as Row;
+                        if(r==null)continue;
+                        Font lf=r.Name=="remote" || r.Name=="dcRestart"?latin:body;
+                        int lw=Measure(dc,r.Text,lf);
+                        int hw=0;
+                        if(r.Status)hw=statusWidth;
+                        else if(r.Name.StartsWith("companion:task:"))hw=taskHintWidth;
+                        if(!String.IsNullOrEmpty(r.Hint))hw=Math.Max(hw,Measure(dc,r.Hint,small));
+                        int right=r.HasDropDownItems?Px(47):Px(20);
+                        int reserve=hw>0?hw+Px(14):0;
+                        width=Math.Max(width,Px(48)+lw+reserve+right+Px(4));
+                    }
+                    m.MinimumSize=new Size(width,0);m.BackColor=surface;m.ForeColor=ink;m.Font=body;
+                    m.Padding=new Padding(0,Px(12),0,Px(12));
+                    foreach(ToolStripItem item in m.Items){
+                        item.Margin=Padding.Empty;
+                        item.Size=new Size(width,Px(item is Row?28:17));
+                    }
+                    m.ResumeLayout(true);m.PerformLayout();m.Round();
                 }
-                m.ResumeLayout(true);m.PerformLayout();m.Round();
             }
             Update(data);
         }
@@ -448,6 +595,29 @@ namespace GemLatch {
             Status("gateway",s.Gateway,s.GatewayText,"127.0.0.1:"+s.Port+(s.Tools>0?"  ·  "+s.Tools+" 个工具  ·  v"+s.Version:""));
             Status("tunnel",s.Tunnel,Snapshot.Label(s.Tunnel),"ngrok 本地会话与指向网关的 HTTPS 隧道");
             Status("remote",s.Remote,Snapshot.Label(s.Remote),"Remote 进程数 "+s.Processes+"，连接依据本次设备会话日志");
+            if(companions!=null){
+                if(companions.Services!=null){
+                    foreach(var svc in companions.Services){
+                        if(svc==null || String.IsNullOrWhiteSpace(svc.Id))continue;
+                        string key="companion:status:"+svc.Id;
+                        if(!rows.ContainsKey(key))continue;
+                        string st;
+                        if(s.CompanionStates==null || !s.CompanionStates.TryGetValue(svc.Id,out st) || String.IsNullOrEmpty(st))st="checking";
+                        string tip=String.IsNullOrWhiteSpace(svc.Tooltip)?svc.Name:svc.Tooltip;
+                        Status(key,st,Snapshot.ServiceLabel(st),tip);
+                    }
+                }
+                if(companions.Tasks!=null){
+                    foreach(var task in companions.Tasks){
+                        if(task==null || String.IsNullOrWhiteSpace(task.Id))continue;
+                        string key="companion:task:"+task.Id;
+                        if(!rows.ContainsKey(key))continue;
+                        string hint;
+                        if(s.CompanionHints==null || !s.CompanionHints.TryGetValue(task.Id,out hint))hint="";
+                        rows[key].Hint=hint??"";
+                    }
+                }
+            }
             ActionRow("group",s.Gateway!="off" || s.Tunnel!="off",s.Operation,s.Gateway!="checking" && s.Gateway!="unknown");
             ActionRow("dc",s.Remote!="off",s.RemoteOperation,s.Remote!="checking" && s.Remote!="unknown");
             rows["restart"].Enabled=rows["dc"].Enabled || rows["group"].Enabled;

@@ -123,11 +123,103 @@ function Test-RemoteSocket($Procs) {
     return [bool]($sockets | Where-Object RemoteAddress -NotMatch '^(127\.|::1$|::ffff:127\.)' | Select-Object -First 1)
 }
 
+function Read-LocalHttpStatus([int]$Port, [string]$Path) {
+    try {
+        $cleanPath = if ($Path) { $Path.TrimStart('/') } else { '' }
+        $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$Port/$cleanPath")
+        $request.Proxy = $null
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = $request.ReadWriteTimeout = 1500
+        $response = $request.GetResponse()
+        try {
+            $reader = [IO.StreamReader]::new($response.GetResponseStream())
+            try {
+                [pscustomobject]@{
+                    StatusCode = [int]$response.StatusCode
+                    Body       = $reader.ReadToEnd()
+                }
+            } finally { $reader.Dispose() }
+        } finally { $response.Dispose() }
+    } catch { }
+}
+
+function Test-LocalTcpPort([int]$Port, [int]$TimeoutMs = 250) {
+    $tcp = $null
+    try {
+        $tcp = [Net.Sockets.TcpClient]::new()
+        $ar = $tcp.BeginConnect('127.0.0.1', $Port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) { return $false }
+        $tcp.EndConnect($ar)
+        return $true
+    } catch { return $false }
+    finally { if ($tcp) { $tcp.Dispose() } }
+}
+
+function Get-CompanionServiceState($Service) {
+    $port = 0
+    try { $port = [int]$Service.Port } catch { return 'off' }
+    if ($port -lt 1 -or $port -gt 65535) { return 'off' }
+    $probeType = if ($Service.ProbeType) { ([string]$Service.ProbeType).ToLowerInvariant() } else { 'http' }
+    if ($probeType -eq 'tcp') {
+        if (Test-LocalTcpPort $port) { return 'online' }
+        return 'off'
+    }
+    $path = if ($Service.HealthPath) { [string]$Service.HealthPath } else { 'health' }
+    $resp = Read-LocalHttpStatus $port $path
+    if (-not $resp) { return 'off' }
+    if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) { return 'error' }
+    if ($Service.HealthJsonField) {
+        try {
+            $json = $resp.Body | ConvertFrom-Json -ErrorAction Stop
+            $field = [string]$Service.HealthJsonField
+            if ($null -eq $json -or -not ($json.PSObject.Properties.Name -contains $field)) { return 'error' }
+            $val = $json.$field
+            if ($null -ne $Service.HealthJsonValue -and [string]$Service.HealthJsonValue -ne '') {
+                if ([string]$val -eq [string]$Service.HealthJsonValue) { return 'online' }
+                return 'error'
+            }
+            if ($val) { return 'online' }
+            return 'error'
+        } catch { return 'error' }
+    }
+    return 'online'
+}
+
+function Get-CompanionTaskHint($Task) {
+    try {
+        if ($Task.TaskName) {
+            $st = Get-ScheduledTask -TaskName ([string]$Task.TaskName) -ErrorAction SilentlyContinue
+            if ($st -and $st.State -eq 'Running') {
+                if ($Task.RunningHint) { return [string]$Task.RunningHint }
+                return '运行中'
+            }
+        }
+        if ($Task.LogDir -and $Task.DonePattern -and (Test-Path -LiteralPath ([string]$Task.LogDir) -PathType Container)) {
+            $filter = if ($Task.LogFilter) { [string]$Task.LogFilter } else { '*.log' }
+            $latest = Get-ChildItem -LiteralPath ([string]$Task.LogDir) -Filter $filter -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($latest) {
+                $lines = @(Get-Content -LiteralPath $latest.FullName -Tail 200 -Encoding UTF8 -ErrorAction SilentlyContinue)
+                $rx = [regex]::new([string]$Task.DonePattern)
+                for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+                    $m = $rx.Match($lines[$i])
+                    if ($m.Success) {
+                        if ($m.Groups.Count -ge 3 -and $m.Groups[2].Value) { return $m.Groups[2].Value }
+                        if ($m.Groups.Count -ge 2 -and $m.Groups[1].Value) { return $m.Groups[1].Value }
+                        return '已完成'
+                    }
+                }
+            }
+        }
+    } catch { }
+    return ''
+}
+
 function Get-TrayProbe($Config) {
     $runtime = Join-Path $Config.RepoRoot '.runtime'
     $ledger = $null
     try { $ledger = [IO.File]::ReadAllText((Join-Path $runtime 'processes.json')) | ConvertFrom-Json -ErrorAction Stop } catch { }
-    $result = [ordered]@{ Gateway='off'; Tunnel='off'; Remote='unknown'; Version=''; Tools=0; Processes=0; Origin=''; CanCopy=$false; HasLog=$false }
+    $result = [ordered]@{ Gateway='off'; Tunnel='off'; Remote='unknown'; Version=''; Tools=0; Processes=0; Origin=''; CanCopy=$false; HasLog=$false; CompanionStates=@{}; CompanionHints=@{} }
     $health = Read-LocalJson $Config.Port 'health'
     if ($health.status -eq 'ok' -and $health.version -match '^\d+\.\d+\.\d+[-+.a-zA-Z0-9]*$' -and $health.tools -match '^\d+$') {
         $result.Gateway = 'online'
@@ -166,5 +258,17 @@ function Get-TrayProbe($Config) {
     } catch { $result.Remote = 'unknown' }
     $result.HasLog = (Test-Path -LiteralPath (Join-Path $runtime 'desktop-commander.stdout.log')) -or
         (Test-Path -LiteralPath (Join-Path $runtime 'desktop-commander.stderr.log'))
+    if ($Config.Companions) {
+        foreach ($svc in @($Config.Companions.Services)) {
+            if ($svc -and $svc.Id) {
+                $result.CompanionStates[[string]$svc.Id] = Get-CompanionServiceState $svc
+            }
+        }
+        foreach ($task in @($Config.Companions.Tasks)) {
+            if ($task -and $task.Id) {
+                $result.CompanionHints[[string]$task.Id] = Get-CompanionTaskHint $task
+            }
+        }
+    }
     [pscustomobject]$result
 }

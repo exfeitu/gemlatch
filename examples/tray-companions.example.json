@@ -1,0 +1,65 @@
+{
+  "Companions": {
+    "MenuTitle": "本地扩展与工具",
+    "Services": [
+      {
+        "Id": "filebrowser",
+        "Name": "FileBrowser 审片台",
+        "ProbeType": "http",
+        "Port": 8080,
+        "HealthPath": "health",
+        "HealthJsonField": "message",
+        "HealthJsonValue": "ok",
+        "Url": "https://your-host.example.ts.net:8443/",
+        "OpenLabel": "打开审片台 (FileBrowser)",
+        "RestartLabel": "重启 FileBrowser",
+        "RestartScript": "D:\\Apps\\YourOps\\Restart-FileBrowser.ps1",
+        "Tooltip": "本地文件与媒体浏览器 (127.0.0.1:8080)"
+      },
+      {
+        "Id": "hapi",
+        "Name": "HAPI (Codex)",
+        "ProbeType": "tcp",
+        "Port": 3006,
+        "Url": "https://your-host.example.ts.net/",
+        "OpenLabel": "打开 HAPI (Codex)",
+        "RestartLabel": "重启 HAPI",
+        "RestartTasks": [
+          "MyOps-HapiHub",
+          "MyOps-HapiRunner"
+        ],
+        "StopPortOnRestart": true,
+        "Tooltip": "本地 Codex 远程服务 (127.0.0.1:3006)"
+      }
+    ],
+    "Tasks": [
+      {
+        "Id": "github-sync",
+        "Label": "立即同步 GitHub 仓库",
+        "TaskName": "MyOps-GitHubSync",
+        "LogDir": "D:\\Apps\\YourOps\\logs",
+        "LogFilter": "sync-*.log",
+        "LogLabel": "查看 GitHub 同步日志",
+        "DonePattern": "\\[(\\d{4}-\\d{2}-\\d{2} (\\d{2}:\\d{2})):\\d{2}\\] \\[INFO\\] === Sync done:",
+        "RunningHint": "同步中"
+      },
+      {
+        "Id": "codex-hapi-sync",
+        "Label": "同步 Codex 历史到 HAPI",
+        "Script": "D:\\Apps\\YourOps\\Sync-CodexToHapi.ps1"
+      }
+    ],
+    "Folders": [
+      {
+        "Id": "output",
+        "Label": "打开媒体产出目录",
+        "Path": "D:\\Media\\Output"
+      },
+      {
+        "Id": "ops",
+        "Label": "打开运维脚本目录",
+        "Path": "D:\\Apps\\YourOps"
+      }
+    ]
+  }
+}

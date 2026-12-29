@@ -73,6 +73,141 @@ function Find-RepoRoot {
     return $null
 }
 
+function Test-CompanionId([string]$Id) {
+    return -not [string]::IsNullOrWhiteSpace($Id) -and ($Id -match '^[a-zA-Z0-9_-]{1,48}$')
+}
+
+function Resolve-CompanionConfig($Raw) {
+    if (-not $Raw -or $Raw -isnot [pscustomobject]) { return $null }
+    $title = if ($Raw.PSObject.Properties['MenuTitle'] -and $Raw.MenuTitle -is [string] -and -not [string]::IsNullOrWhiteSpace($Raw.MenuTitle)) {
+        $Raw.MenuTitle.Trim()
+    } else { '扩展服务与工具' }
+
+    $services = New-Object System.Collections.ArrayList
+    $seenSvc = @{}
+    if ($Raw.PSObject.Properties['Services'] -and $null -ne $Raw.Services) {
+        foreach ($item in @($Raw.Services)) {
+            if (-not $item -or $item -isnot [pscustomobject]) { continue }
+            $id = if ($item.PSObject.Properties['Id']) { [string]$item.Id } else { '' }
+            $name = if ($item.PSObject.Properties['Name']) { [string]$item.Name } else { '' }
+            if (-not (Test-CompanionId $id) -or [string]::IsNullOrWhiteSpace($name) -or $seenSvc.ContainsKey($id)) { continue }
+            $port = 0
+            try { $port = [int]$item.Port } catch { continue }
+            if ($port -lt 1 -or $port -gt 65535) { continue }
+            $probeType = if ($item.PSObject.Properties['ProbeType'] -and $item.ProbeType) { ([string]$item.ProbeType).ToLowerInvariant() } else { 'http' }
+            if ($probeType -notin 'http','tcp') { $probeType = 'http' }
+            $url = if ($item.PSObject.Properties['Url'] -and $item.Url -is [string] -and $item.Url -match '^https?://[^\s]+$') { $item.Url.Trim() } else { '' }
+            $restartScript = if ($item.PSObject.Properties['RestartScript'] -and $item.RestartScript -is [string] -and $item.RestartScript -match '\.ps1$') { $item.RestartScript.Trim() } else { '' }
+            $restartTasks = @()
+            if ($item.PSObject.Properties['RestartTasks'] -and $null -ne $item.RestartTasks) {
+                $restartTasks = @($item.RestartTasks | Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+            }
+            $seenSvc[$id] = $true
+            [void]$services.Add([pscustomobject]@{
+                Id                = $id
+                Name              = $name.Trim()
+                ProbeType         = $probeType
+                Port              = $port
+                HealthPath        = if ($item.PSObject.Properties['HealthPath'] -and $item.HealthPath) { ([string]$item.HealthPath).TrimStart('/') } else { 'health' }
+                HealthJsonField   = if ($item.PSObject.Properties['HealthJsonField'] -and $item.HealthJsonField) { [string]$item.HealthJsonField } else { '' }
+                HealthJsonValue   = if ($item.PSObject.Properties['HealthJsonValue'] -and $null -ne $item.HealthJsonValue) { [string]$item.HealthJsonValue } else { '' }
+                Url               = $url
+                OpenLabel         = if ($item.PSObject.Properties['OpenLabel'] -and $item.OpenLabel) { ([string]$item.OpenLabel).Trim() } else { "打开 $($name.Trim())" }
+                RestartLabel      = if ($item.PSObject.Properties['RestartLabel'] -and $item.RestartLabel) { ([string]$item.RestartLabel).Trim() } else { "重启 $($name.Trim())" }
+                RestartScript     = $restartScript
+                RestartTasks      = $restartTasks
+                StopPortOnRestart = [bool]($item.PSObject.Properties['StopPortOnRestart'] -and $item.StopPortOnRestart)
+                Tooltip           = if ($item.PSObject.Properties['Tooltip'] -and $item.Tooltip) { ([string]$item.Tooltip).Trim() } else { "127.0.0.1:$port" }
+            })
+        }
+    }
+
+    $tasks = New-Object System.Collections.ArrayList
+    $seenTask = @{}
+    if ($Raw.PSObject.Properties['Tasks'] -and $null -ne $Raw.Tasks) {
+        foreach ($item in @($Raw.Tasks)) {
+            if (-not $item -or $item -isnot [pscustomobject]) { continue }
+            $id = if ($item.PSObject.Properties['Id']) { [string]$item.Id } else { '' }
+            $label = if ($item.PSObject.Properties['Label']) { [string]$item.Label } else { '' }
+            if (-not (Test-CompanionId $id) -or [string]::IsNullOrWhiteSpace($label) -or $seenTask.ContainsKey($id)) { continue }
+            $taskName = if ($item.PSObject.Properties['TaskName'] -and $item.TaskName -is [string]) { $item.TaskName.Trim() } else { '' }
+            $scriptPath = if ($item.PSObject.Properties['Script'] -and $item.Script -is [string] -and $item.Script -match '\.ps1$') { $item.Script.Trim() } else { '' }
+            if (-not $taskName -and -not $scriptPath) { continue }
+            $logDir = if ($item.PSObject.Properties['LogDir'] -and $item.LogDir -is [string]) { $item.LogDir.Trim() } else { '' }
+            $seenTask[$id] = $true
+            [void]$tasks.Add([pscustomobject]@{
+                Id          = $id
+                Label       = $label.Trim()
+                TaskName    = $taskName
+                Script      = $scriptPath
+                LogDir      = $logDir
+                LogFilter   = if ($item.PSObject.Properties['LogFilter'] -and $item.LogFilter) { ([string]$item.LogFilter).Trim() } else { '*.log' }
+                LogLabel    = if ($item.PSObject.Properties['LogLabel'] -and $item.LogLabel) { ([string]$item.LogLabel).Trim() } else { "查看 $($label.Trim()) 日志" }
+                DonePattern = if ($item.PSObject.Properties['DonePattern'] -and $item.DonePattern) { [string]$item.DonePattern } else { '' }
+                RunningHint = if ($item.PSObject.Properties['RunningHint'] -and $item.RunningHint) { ([string]$item.RunningHint).Trim() } else { '运行中' }
+            })
+        }
+    }
+
+    $folders = New-Object System.Collections.ArrayList
+    $seenFolder = @{}
+    if ($Raw.PSObject.Properties['Folders'] -and $null -ne $Raw.Folders) {
+        foreach ($item in @($Raw.Folders)) {
+            if (-not $item -or $item -isnot [pscustomobject]) { continue }
+            $id = if ($item.PSObject.Properties['Id']) { [string]$item.Id } else { '' }
+            $label = if ($item.PSObject.Properties['Label']) { [string]$item.Label } else { '' }
+            $path = if ($item.PSObject.Properties['Path'] -and $item.Path -is [string]) { $item.Path.Trim() } else { '' }
+            if (-not (Test-CompanionId $id) -or [string]::IsNullOrWhiteSpace($label) -or [string]::IsNullOrWhiteSpace($path) -or $seenFolder.ContainsKey($id)) { continue }
+            $seenFolder[$id] = $true
+            [void]$folders.Add([pscustomobject]@{
+                Id    = $id
+                Label = $label.Trim()
+                Path  = $path
+            })
+        }
+    }
+
+    if ($services.Count -eq 0 -and $tasks.Count -eq 0 -and $folders.Count -eq 0) { return $null }
+    return [pscustomobject]@{
+        MenuTitle = $title
+        Services  = @($services)
+        Tasks     = @($tasks)
+        Folders   = @($folders)
+    }
+}
+
+function New-CompanionUiConfig($Companions) {
+    if (-not $Companions) { return $null }
+    $spec = [GemLatch.CompanionConfig]::new()
+    $spec.MenuTitle = [string]$Companions.MenuTitle
+    foreach ($svc in @($Companions.Services)) {
+        $s = [GemLatch.CompanionServiceSpec]::new()
+        $s.Id = [string]$svc.Id
+        $s.Name = [string]$svc.Name
+        $s.Tooltip = [string]$svc.Tooltip
+        $s.OpenLabel = [string]$svc.OpenLabel
+        $s.RestartLabel = [string]$svc.RestartLabel
+        $s.CanOpen = [bool]$svc.Url
+        $s.CanRestart = [bool]($svc.RestartScript -or @($svc.RestartTasks).Count -gt 0)
+        $spec.Services.Add($s)
+    }
+    foreach ($task in @($Companions.Tasks)) {
+        $t = [GemLatch.CompanionTaskSpec]::new()
+        $t.Id = [string]$task.Id
+        $t.Label = [string]$task.Label
+        $t.LogLabel = [string]$task.LogLabel
+        $t.HasLog = [bool]$task.LogDir
+        $spec.Tasks.Add($t)
+    }
+    foreach ($folder in @($Companions.Folders)) {
+        $f = [GemLatch.CompanionFolderSpec]::new()
+        $f.Id = [string]$folder.Id
+        $f.Label = [string]$folder.Label
+        $spec.Folders.Add($f)
+    }
+    return $spec
+}
+
 function Get-Config {
     $repo = Find-RepoRoot
     if (-not $repo) { $repo = $AppDir }
@@ -90,6 +225,7 @@ function Get-Config {
         DesktopCommanderPackage   = '@wonderwhy-er/desktop-commander@latest'
         PollMs                    = 4000
     }
+    $companions = $null
 
     if (Test-Path -LiteralPath $ConfigPath) {
         try {
@@ -101,6 +237,9 @@ function Get-Config {
             }
             foreach ($k in @($cfg.Keys)) {
                 if ($null -ne $j.$k) { $cfg[$k] = $j.$k }
+            }
+            if ($j.PSObject.Properties['Companions'] -and $null -ne $j.Companions) {
+                $companions = Resolve-CompanionConfig $j.Companions
             }
         } catch {
             Write-Log 'config parse failed'
@@ -117,6 +256,7 @@ function Get-Config {
         if ([int]$cfg[$key] -lt 1 -or [int]$cfg[$key] -gt 65535) { throw 'Invalid port' }
     }
     $cfg.PollMs = [math]::Max(1000,[int]$cfg.PollMs)
+    $cfg.Companions = $companions
     return $cfg
 }
 
@@ -125,11 +265,24 @@ $script:View = [GemLatch.Snapshot]::new()
 $script:View.Port = $Cfg.Port
 $script:View.ApiPort = $Cfg.NgrokApiPort
 $script:Ui = [GemLatch.TrayMenu]::new($false)
+$script:Ui.ConfigureCompanions((New-CompanionUiConfig $Cfg.Companions))
 $ThemeFile = Join-Path $AppDir 'appearance.txt'
 
 function Set-ProbeView($Result) {
     foreach ($key in 'Gateway','Tunnel','Remote','Version','Tools','Processes','CanCopy','HasLog') {
         $script:View.$key = $Result.$key
+    }
+    $script:View.CompanionStates.Clear()
+    if ($Result.PSObject.Properties['CompanionStates'] -and $Result.CompanionStates) {
+        foreach ($entry in $Result.CompanionStates.GetEnumerator()) {
+            $script:View.CompanionStates[[string]$entry.Key] = [string]$entry.Value
+        }
+    }
+    $script:View.CompanionHints.Clear()
+    if ($Result.PSObject.Properties['CompanionHints'] -and $Result.CompanionHints) {
+        foreach ($entry in $Result.CompanionHints.GetEnumerator()) {
+            $script:View.CompanionHints[[string]$entry.Key] = [string]$entry.Value
+        }
     }
     $script:View.Stamp = Get-Date -Format 'HH:mm:ss'
     $script:View.Refreshing = $false
@@ -599,7 +752,7 @@ function Get-LogSummary([string]$Path,[bool]$Remote) {
         if ($Remote) {
             $event = Get-RemoteEvent ($line -replace '^[^a-zA-Z]+','')
             if ($event) { 'Remote  ·  ' + [GemLatch.Snapshot]::Label($event) }
-        } elseif ($line -match '^\[\d\d-\d\d \d\d:\d\d:\d\d\] (?:state (?:[a-z]+ ){2}[a-z]+|tray started|config reloaded|(?:dc )?(?:start|stop) (?:launched|failed|error|aborted: missing file)|dc stop: terminated \d+/\d+ process\(es\)|command [a-z]+ failed|monitor resumed|recovery (?:dc|group)Start|update (?:checked|failed [a-z]+)|probe failed|tick failed at \d+|login task unavailable|config parse failed)$') {
+        } elseif ($line -match '^\[\d\d-\d\d \d\d:\d\d:\d\d\] (?:state (?:[a-z]+ ){2}[a-z]+|tray started|config reloaded|(?:dc )?(?:start|stop) (?:launched|failed|error|aborted: missing file)|dc stop: terminated \d+/\d+ process\(es\)|companion [a-zA-Z0-9_-]+ (?:restart|task)|command [a-zA-Z0-9_:-]+ failed|monitor resumed|recovery (?:dc|group)Start|update (?:checked|failed [a-z]+)|probe failed|tick failed at \d+|login task unavailable|config parse failed)$') {
             $line
         }
     }
@@ -736,9 +889,95 @@ function Update-ReleaseJob {
         if (!$script:RestartTray) { Publish-View }
     }
 }
+function Invoke-CompanionCommand([string]$Action, [string]$Id) {
+    if (-not $Cfg.Companions) { return }
+    switch ($Action) {
+        'open' {
+            $svc = @($Cfg.Companions.Services) | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+            if ($svc -and $svc.Url -match '^https?://[^\s]+$') {
+                Start-Process $svc.Url
+            }
+        }
+        'restart' {
+            $svc = @($Cfg.Companions.Services) | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+            if (-not $svc) { return }
+            if ($svc.StopPortOnRestart -and $svc.Port -ge 1) {
+                $listeners = @(Get-NetTCPConnection -LocalPort ([int]$svc.Port) -State Listen -ErrorAction SilentlyContinue |
+                    Select-Object -ExpandProperty OwningProcess -Unique)
+                foreach ($ownerPid in $listeners) {
+                    if ($ownerPid -and $ownerPid -ne $PID) {
+                        Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+            $launched = $false
+            if ($svc.RestartScript) {
+                if (Test-Path -LiteralPath $svc.RestartScript -PathType Leaf) {
+                    Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList @(
+                        '-NoProfile','-ExecutionPolicy','Bypass','-File',('"' + $svc.RestartScript + '"')
+                    )
+                    $launched = $true
+                } else {
+                    Show-Notice $svc.Name '重启脚本不存在，请检查本机配置。' Warning
+                    return
+                }
+            }
+            foreach ($taskName in @($svc.RestartTasks)) {
+                Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+                $launched = $true
+            }
+            if ($launched) {
+                Write-Log "companion $Id restart"
+                Show-Notice $svc.Name '正在重启服务…'
+                Request-Probe
+            }
+        }
+        'task' {
+            $task = @($Cfg.Companions.Tasks) | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+            if (-not $task) { return }
+            if ($task.TaskName) {
+                Start-ScheduledTask -TaskName $task.TaskName -ErrorAction Stop
+            } elseif ($task.Script) {
+                if (-not (Test-Path -LiteralPath $task.Script -PathType Leaf)) {
+                    Show-Notice $task.Label '任务脚本不存在，请检查本机配置。' Warning
+                    return
+                }
+                Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList @(
+                    '-NoProfile','-ExecutionPolicy','Bypass','-File',('"' + $task.Script + '"')
+                )
+            } else { return }
+            Write-Log "companion $Id task"
+            Show-Notice $task.Label '已触发后台任务。'
+            Request-Probe
+        }
+        'log' {
+            $task = @($Cfg.Companions.Tasks) | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+            if (-not $task -or -not $task.LogDir) { return }
+            $latest = if (Test-Path -LiteralPath $task.LogDir -PathType Container) {
+                Get-ChildItem -LiteralPath $task.LogDir -Filter $task.LogFilter -File -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            } else { $null }
+            if ($latest) { Start-Process notepad.exe ('"' + $latest.FullName + '"') }
+            else { Show-Notice $task.Label '暂无日志文件。' Warning }
+        }
+        'folder' {
+            $folder = @($Cfg.Companions.Folders) | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+            if (-not $folder) { return }
+            if (Test-Path -LiteralPath $folder.Path -PathType Container) {
+                Start-Process explorer.exe ('"' + $folder.Path + '"')
+            } else {
+                Show-Notice $folder.Label '目录不可用，请检查本机配置。' Warning
+            }
+        }
+    }
+}
+
 function Invoke-TrayCommand([string]$Command) {
     if ($script:Installing) { return }
     switch -Regex ($Command) {
+        '^companion:(open|restart|task|log|folder):([a-zA-Z0-9_-]+)$' {
+            Invoke-CompanionCommand $Matches[1] $Matches[2]
+        }
         '^(group|dc)(Start|Stop|Restart)$' {
             if (-not $Command.EndsWith('Start')) {
                 $script:Confirming = $true
@@ -776,8 +1015,11 @@ function Invoke-TrayCommand([string]$Command) {
             $View.Port=$Cfg.Port
             $View.ApiPort=$Cfg.NgrokApiPort
             $View.Gateway=$View.Tunnel=$View.Remote='checking'
+            $View.CompanionStates.Clear()
+            $View.CompanionHints.Clear()
             $View.CanCopy=$false
             $script:Origin=''
+            $Ui.ConfigureCompanions((New-CompanionUiConfig $Cfg.Companions))
             Publish-View
             Request-Probe
             Write-Log 'config reloaded'

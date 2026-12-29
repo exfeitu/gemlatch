@@ -338,6 +338,114 @@ try {
     $job=Start-ScriptJob $jobFile @{}
     Assert-Equal (Complete-ScriptJob $job) $false 'failed job'
     Assert-Equal ([IO.File]::ReadAllText($StatusLog) -match 'never-log-this') $false 'error redaction'
+
+    # Optional companion services, tasks and folders (config-driven, default off).
+    $companionLogs = (New-Item -ItemType Directory -Path (Join-Path $dir 'companion-logs')).FullName
+    @(
+        '[2026-12-29 09:00:12] [INFO] === Sync done: Cloned=0 Updated=1 ===',
+        '[2026-12-29 14:02:06] [INFO] === Sync done: Cloned=0 Updated=0 ==='
+    ) | Set-Content (Join-Path $companionLogs 'sync-2026-12-29.log') -Encoding UTF8
+
+    $rawCompanions = @{
+        MenuTitle = '本地扩展与工具'
+        Services = @(
+            @{
+                Id='fb'; Name='FileBrowser 审片台'; ProbeType='http'; Port=8080; HealthPath='health'
+                HealthJsonField='message'; HealthJsonValue='ok'; Url='https://example.invalid:8443/'
+                OpenLabel='打开审片台 (FileBrowser)'; RestartLabel='重启 FileBrowser'; RestartScript='C:\demo\restart.ps1'
+            },
+            @{
+                Id='hapi'; Name='HAPI (Codex)'; ProbeType='tcp'; Port=3006; Url='https://example.invalid/'
+                OpenLabel='打开 HAPI (Codex)'; RestartLabel='重启 HAPI'; RestartTasks=@('Demo-Hapi'); StopPortOnRestart=$true
+            },
+            @{
+                Id='bad url'; Name='Ignored Bad Id'; ProbeType='http'; Port=8081
+            },
+            @{
+                Id='badport'; Name='Ignored Bad Port'; ProbeType='http'; Port=99999
+            },
+            @{
+                Id='unsafeurl'; Name='Safe Probe Only'; ProbeType='http'; Port=8082; Url='javascript:alert(1)'; RestartScript='C:\demo\evil.exe'
+            }
+        )
+        Tasks = @(
+            @{
+                Id='sync'; Label='立即同步 GitHub 仓库'; TaskName='Demo-Sync'; LogDir=$companionLogs
+                LogFilter='sync-*.log'; LogLabel='查看 GitHub 同步日志'
+                DonePattern='\[(\d{4}-\d{2}-\d{2} (\d{2}:\d{2})):\d{2}\] \[INFO\] === Sync done:'
+                RunningHint='同步中'
+            }
+        )
+        Folders = @(
+            @{ Id='out'; Label='打开媒体产出目录'; Path=$dir }
+        )
+    } | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+
+    $resolved = Resolve-CompanionConfig $rawCompanions
+    Assert-Equal $resolved.Services.Count 3 'companion valid services filtered'
+    Assert-Equal $resolved.Services[2].Url '' 'companion rejects non-http url'
+    Assert-Equal $resolved.Services[2].RestartScript '' 'companion rejects non-ps1 script'
+    Assert-Equal $resolved.Tasks.Count 1 'companion task parsed'
+    Assert-Equal $resolved.Folders.Count 1 'companion folder parsed'
+
+    function Read-LocalHttpStatus($Port,$Path) {
+        if ($Port -eq 8080 -and $Path -eq 'health') { [pscustomobject]@{StatusCode=200;Body='{"message":"ok"}'} }
+        elseif ($Port -eq 8082) { [pscustomobject]@{StatusCode=500;Body='fail'} }
+    }
+    function Test-LocalTcpPort($Port,$TimeoutMs=250) { return ($Port -eq 3006) }
+    function Get-ScheduledTask($TaskName) { [pscustomobject]@{State='Ready'} }
+
+    Assert-Equal (Get-CompanionServiceState $resolved.Services[0]) online 'companion http json probe'
+    Assert-Equal (Get-CompanionServiceState $resolved.Services[1]) online 'companion tcp probe'
+    Assert-Equal (Get-CompanionServiceState $resolved.Services[2]) error 'companion http error probe'
+    Assert-Equal (Get-CompanionTaskHint $resolved.Tasks[0]) '14:02' 'companion log hint'
+
+    $cfgWithCompanions = @{
+        Port=13006; NgrokApiPort=4040; RepoRoot=$dir; PollMs=4000; AutoStart=$false; DesktopCommanderAutoStart=$false
+        Companions=$resolved
+    }
+    $probeWithCompanions = Get-TrayProbe $cfgWithCompanions
+    Assert-Equal $probeWithCompanions.CompanionStates['fb'] online 'tray probe companion http'
+    Assert-Equal $probeWithCompanions.CompanionStates['hapi'] online 'tray probe companion tcp'
+    Assert-Equal $probeWithCompanions.CompanionHints['sync'] '14:02' 'tray probe companion hint'
+
+    $ui.ConfigureCompanions((New-CompanionUiConfig $resolved))
+    Set-ProbeView $probeWithCompanions
+    $ui.Update($View)
+    Assert-Equal $ui.Root.Items['companion:status:fb'].Enabled $false 'companion status row read-only'
+    Assert-Equal $ui.Root.Items['companion:status:hapi'].Enabled $false 'companion tcp status row read-only'
+    $sub = $ui.Root.Items['companionMenu'].DropDown
+    $script:keySeen = ''
+    $sub.Items['companion:open:fb'].PerformClick()
+    Assert-Equal $script:keySeen 'companion:open:fb' 'companion open routing'
+    $sub.Items['companion:restart:hapi'].PerformClick()
+    Assert-Equal $script:keySeen 'companion:restart:hapi' 'companion restart routing'
+    $sub.Items['companion:task:sync'].PerformClick()
+    Assert-Equal $script:keySeen 'companion:task:sync' 'companion task routing'
+    $sub.Items['companion:log:sync'].PerformClick()
+    Assert-Equal $script:keySeen 'companion:log:sync' 'companion log routing'
+    $sub.Items['companion:folder:out'].PerformClick()
+    Assert-Equal $script:keySeen 'companion:folder:out' 'companion folder routing'
+    foreach ($dpi in 96,120,144,192,240) {
+        $ui.FixedDpi = $dpi
+        $ui.Prepare()
+        $ui.Root.Size = $ui.Root.GetPreferredSize([Drawing.Size]::Empty)
+        $sub.PerformLayout()
+        $sub.Size = $sub.GetPreferredSize([Drawing.Size]::Empty)
+        foreach ($m in @($ui.Root,$sub)) {
+            $bmp = $ui.CaptureMenu($m)
+            $bmp.Dispose()
+        }
+    }
+    $ui.FixedDpi = 0
+    $ui.ConfigureCompanions($null)
+    Assert-Equal ($null -eq $ui.Root.Items['companionMenu']) $true 'companion reload cleanup'
+    Assert-Equal ($null -eq $ui.Root.Items['companion:status:fb']) $true 'companion status cleanup'
+
+    $companionLog = Join-Path $dir 'companion-tray.log'
+    @('[12-29 14:00:00] companion fb restart','[12-29 14:00:01] companion sync task','secret=leak') | Set-Content $companionLog
+    $filteredCompanion = @(Get-LogSummary $companionLog $false)
+    Assert-Equal $filteredCompanion.Count 2 'companion safe log filtering'
 } finally {
     $probeWorker.Dispose()
     $ui.Dispose()
