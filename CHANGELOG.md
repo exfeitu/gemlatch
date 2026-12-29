@@ -1,5 +1,19 @@
 # Changelog / 更新说明
 
+## 0.8.4 (本地验证)
+
+合并 [DicSeek/gemlatch v0.8.3](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.3) 及上游 v0.8.2 的改动。保留本分支的 20B 托盘、独立隧道配置、多目录授权和升级来源。
+
+### 上游 0.8.3 (2026-12-29)
+
+- **Gemini Web @mentions / 应用选择 (#68, #69)** — Recognize selected Lexical mentions by their exact @name inside the editor. Plain typed text stays unconfirmed. / 修复 Lexical 编辑器中已选中应用仍报 `chip_not_confirmed` 的问题，仅接受编辑器内完整匹配的加粗 `@应用名`，普通输入仍不算选中。
+- **Doctor login check / 登录检查 (#65)** — Detect the Google header sign-in link on guest pages even when the composer is available. / 修复访客页面已有输入框时 `gemlatch doctor` 误报已登录的问题。
+
+### 上游 0.8.2 (2026-12-27)
+
+- **Unified DOM error logging / 网页端 DOM 异常统一落盘**: Add `src/error_log.rs` (`schema_version = 1`, `source = "gemlatch"`) and hook `record_dom_error` into selector validation, CDP page probing, DOM JavaScript exception classification, and blocking approval detection. Honors `ORCH_ERROR_LOG_PATH` / `GEMLATCH_ERROR_LOG_PATH` for cross-process OrchRuntime diagnostics or falls back to `<gemlatch_root>/.runtime/errors.jsonl` in standalone release runs, enforcing local path / reparse-point safety and secret/path redaction. / 新增 `src/error_log.rs` 统一 v1 错误落盘模块，接入选择器校验、CDP 页面探测、DOM JS 异常分类与阻塞弹窗检测；支持 `ORCH_ERROR_LOG_PATH` 跨进程协同或独立运行 `.runtime/errors.jsonl` 落盘，并执行重解析点防护与路径/密钥脱敏。
+- **Worker schema slimming & Neon Connecting recovery / Worker 工具精简与 Neon Connecting 自愈 (#55, #63)**: Slim worker MCP tool schemas and auto-recover wedged `Neon` `Connecting` turns during delegated sessions. / 精简 Worker 端 MCP Schema 并支持委派会话中卡住的 `Neon` `Connecting` 轮次自动恢复。
+
 ## 0.8.3 (2026-12-28)
 
 - Windows 11 通知使用 GemLatch 名称和 20B 极光飞矢图标。托盘、预览和通知共用 SVG 图源。连接异常用文字说明，通知中隐藏私密地址。

@@ -17,7 +17,7 @@
   <img src="docs/images/demo-2-subagent-split.gif" alt="GemLatch 子代理闭环委派演示" width="820">
 </p>
 
-Windows 可使用[托盘菜单](scripts/tray/README.md)。首次未配置时默认授权实际程序所在目录，请解压到独立可写文件夹。详见[工作区、自动恢复和更新](scripts/tray/README.md#工作区和授权)。本分支合并了[上游 v0.8.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.1)，支持多目录授权读写及 ngrok 专用配置。
+Windows 可使用[托盘菜单](scripts/tray/README.md)。首次未配置时默认授权实际程序所在目录，请解压到独立可写文件夹。详见[工作区、自动恢复和更新](scripts/tray/README.md#工作区和授权)。本分支合并了[上游 v0.8.3](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.3)，支持多目录授权读写及 ngrok 专用配置。
 
 ## 3 步极简上手
 

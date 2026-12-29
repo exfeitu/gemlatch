@@ -10,7 +10,7 @@
 
 Turn Gemini Web into your local coding agent — or an async subagent for **Claude Code**, **Cursor**, **Codex**, and **Antigravity**. Official MCP, single Rust binary, zero browser plugins, sandboxed patch & rollback.
 
-Windows users can also launch the [tray menu](scripts/tray/README.md). This fork integrates [upstream v0.8.1](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.1) with scoped writable roots and dedicated ngrok profiles.
+Windows users can also launch the [tray menu](scripts/tray/README.md). This fork integrates [upstream v0.8.3](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.3) with scoped writable roots and dedicated ngrok profiles.
 
 <p align="center">
   <img src="docs/images/quota-comparison.png" alt="Save 80%-90% main-agent quota on multi-file tasks with GemLatch" width="820">
