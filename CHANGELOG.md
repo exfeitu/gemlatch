@@ -1,10 +1,11 @@
 # Changelog / 更新说明
 
-## 0.8.4 (本地验证)
+## 0.8.4 (2026-12-29)
 
 合并 [DicSeek/gemlatch v0.8.3](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.3) 及上游 v0.8.2 的改动。保留本分支的 20B 托盘、独立隧道配置、多目录授权和升级来源。
 
 - 新增本次会话的服务守护开关。网关、隧道和 Remote 分别退避。唤醒后主动复查，过滤短暂网络波动和重复恢复通知。Remote 结合工作进程、连接及近期设备心跳判定。
+- 托盘新增可选、配置驱动的扩展服务与工具面板（`Companions`），默认关闭且不随版本更新覆盖。支持通过本机 `config.json` 监控 `127.0.0.1` 的 HTTP/TCP 服务（如 FileBrowser、HAPI）、触发计划任务或 `.ps1` 脚本、查看最新日志与常用目录快捷入口，示例见 `examples/tray-companions.example.json`。
 - 托盘显示当前版本、下载进度、已缓存版本和失败类型。安装前重新检查可信发布源与摘要，保留手动确认、原子替换和失败回滚。
 - 修复启动时对 allowlist 顶层 shell 选项的就绪判断和托盘后台任务误报。网页诊断日志另外隐藏 URL 和 MCP 路径。
 
