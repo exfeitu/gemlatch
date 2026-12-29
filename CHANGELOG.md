@@ -1,5 +1,11 @@
 # Changelog / 更新说明
 
+## 0.8.5 (2026-12-29)
+
+- Windows 托盘可选「家里电脑」菜单。按 Tailscale 设备身份确认在线状态，展开后分别检查 FileBrowser、HAPI、VS Code Remote-SSH、SSH 和三个共享盘。没有配置时隐藏入口。
+- Windows 更新器保留本机配置。已配置 `HomeComputer` 时，拒绝缺少该入口的旧托盘包。
+- Windows tray users can opt into a home PC menu with independent checks for web, development and file shortcuts. The updater checks package compatibility before replacing the tray.
+
 ## 0.8.4 (2026-12-29)
 
 合并 [DicSeek/gemlatch v0.8.3](https://github.com/DicSeek/gemlatch/releases/tag/v0.8.3) 及上游 v0.8.2 的改动。保留本分支的 20B 托盘、独立隧道配置、多目录授权和升级来源。
