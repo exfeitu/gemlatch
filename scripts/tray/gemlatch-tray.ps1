@@ -9,7 +9,8 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tray\gemlatch-tray.ps1
 # 首次运行会在本目录生成 config.json（本机路径，不入库）与 .icons 图标缓存。
 
-param([string]$CaptureDirectory,[switch]$AfterUpdate)
+param([string]$CaptureDirectory,[switch]$AfterUpdate,
+      [ValidatePattern('^[01]{2}$')][string]$ResumeGuards)
 
 $AppDir = $PSScriptRoot
 if (-not $AppDir) { $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -379,6 +380,8 @@ function Get-Config {
 
 $script:Cfg            = Get-Config
 $script:View = [GemLatch.Snapshot]::new()
+$AutoHotFile=Join-Path $Cfg.RepoRoot '.runtime\auto-hot-update'
+$View.AutoHot=[IO.File]::Exists($AutoHotFile)
 $script:View.Port = $Cfg.Port
 $script:View.ApiPort = $Cfg.NgrokApiPort
 $script:Ui = [GemLatch.TrayMenu]::new($false)
@@ -387,6 +390,7 @@ Reset-HomeComputer
 $ThemeFile = Join-Path $AppDir 'appearance.txt'
 
 function Set-ProbeView($Result) {
+    $View.HotReady=[bool]$Result.HotReady
     foreach ($key in 'Gateway','Tunnel','Remote','Version','Tools','Processes','CanCopy','HasLog') {
         $script:View.$key = $Result.$key
     }
@@ -453,6 +457,10 @@ $script:RemoteRetry = @{}
 $script:LastAttempt = $script:DcLastAttempt = [datetime]::MinValue
 $script:SuppressAuto = $script:DcSuppressAuto = [bool]$AfterUpdate
 $script:GuardPair=$script:GuardRemote=$null
+if ($ResumeGuards -and !$AfterUpdate) {
+    $script:GuardPair=$ResumeGuards[0] -eq '1'
+    $script:GuardRemote=$ResumeGuards[1] -eq '1'
+}
 $script:LastTick=[datetime]::MinValue
 $script:ResumeUntil=[datetime]::MinValue
 $script:Incident=@{}
@@ -505,7 +513,7 @@ function Start-GemLatch([switch]$Recover) {
         return $false
     }
 
-    $params = @{ RedactUrl = $true; Workspace = [string]$script:Cfg.Workspace; Port = [int]$script:Cfg.Port }
+    $params = @{ RedactUrl = $true; Workspace = [string]$script:Cfg.Workspace; Port = [int]$script:Cfg.Port; Hot=$true }
     $params.NgrokApiPort = [int]$script:Cfg.NgrokApiPort
     if ($Recover) { $params.Recover=$true; $params.Tunnel='ngrok' }
     if ($script:Cfg.NgrokDomain) { $params['NgrokDomain'] = [string]$script:Cfg.NgrokDomain }
@@ -912,7 +920,7 @@ function Open-LogSummary([bool]$Remote) {
     Start-Process notepad.exe ('"'+$file+'"')
 }
 
-function Start-ReleaseJob([bool]$Install,[switch]$Inspect) {
+function Start-ReleaseJob([bool]$Install,[switch]$Inspect,[switch]$Automatic) {
     if ($script:ReleaseJob -or $script:Installing) { return }
     $root = Split-Path -Parent (Split-Path -Parent $AppDir)
     if ($root -ine $Cfg.RepoRoot -or !(Test-Path -LiteralPath (Join-Path $root 'gemlatch.exe') -PathType Leaf)) {
@@ -925,20 +933,23 @@ function Start-ReleaseJob([bool]$Install,[switch]$Inspect) {
     $params=@{InstallRoot=$root; Action='Download'; ProgressState=$progressState}
     if ($Inspect) { $params.Action='Inspect' }
     if ($Install) {
-        if ($View.Operation -or $View.Gateway -ne 'off' -or $View.Tunnel -ne 'off') {
+        $hot=$View.HotReady -and $View.Gateway -eq 'online'
+        if ($Automatic -and (!$hot -or !$View.AutoHot -or $View.Operation -or $View.RemoteOperation)) { return }
+        if ($View.Operation -or $View.RemoteOperation -or (!$hot -and ($View.Gateway -ne 'off' -or $View.Tunnel -ne 'off'))) {
             Show-Notice '请先停止网关和隧道' '安装不会强行断开现有连接。' Warning
             return
         }
         $script:Confirming=$true
-        try { if (!$Ui.Confirm('update')) { return } }
+        try { if (!$Automatic -and !$Ui.Confirm('update')) { return } }
         finally { $script:Confirming=$false }
-        $params.Action='Install'
+        $params.Action=if ($hot) {'HotInstall'} else {'Install'}
         $params.ExpectedTag=$script:ReadyTag
     }
     if (!$Inspect) { $script:NextCheck=(Get-Date).AddHours(1) }
     $script:ReleaseJob=Start-ScriptJob (Join-Path $root 'scripts\update.ps1') $params
     $script:ReleaseJob | Add-Member NoteProperty Status $progressState
     $script:ReleaseJob | Add-Member NoteProperty Action $params.Action
+    $script:ReleaseJob | Add-Member NoteProperty Automatic ([bool]$Automatic)
     $script:Installing=$Install
     $View.UpdateBusy=$true
     $View.UpdateHint=''
@@ -949,6 +960,11 @@ function Start-ReleaseJob([bool]$Install,[switch]$Inspect) {
 function Update-ReleaseJob {
     $job=$script:ReleaseJob
     if (!$job) {
+        if ($script:AutoHotPending) {
+            $script:AutoHotPending=$false
+            if ($script:ReadyTag) { Start-ReleaseJob $true -Automatic }
+            return
+        }
         if ($Cfg.AutoCheckUpdates -and (Get-Date) -ge $script:NextCheck) { Start-ReleaseJob $false }
         return
     }
@@ -980,6 +996,7 @@ function Update-ReleaseJob {
         $View.LatestTag=$script:ReadyTag
         $View.UpdateSummary=$View.UpdateHint=''
         if ($release.Installed) {
+            $script:HotRestart=$job.Action -eq 'HotInstall'
             $script:RestartTray=$true
             $timer.Stop()
             $context.ExitThread()
@@ -987,16 +1004,19 @@ function Update-ReleaseJob {
             $View.UpdateLabel="安装 $($release.Tag)"
             $View.UpdateHint='已下载'
             $View.UpdateSummary="$($release.Tag) 已下载"
-            if (!$inspect -and $previousTag -ne $release.Tag) {
+            if (!$inspect -and $View.AutoHot -and $View.HotReady -and $script:FailedHotTag -ne $release.Tag) {
+                $script:AutoHotPending=$true
+            } elseif (!$inspect -and $previousTag -ne $release.Tag) {
                 Show-Notice 'GemLatch 更新已下载' '请在托盘设置中确认安装。'
             }
         } else {
             $View.UpdateLabel='检查更新'
             if ($inspect -and $status.Pending) { $View.UpdateSummary=$View.UpdateHint='缓存待核验' }
             elseif (!$inspect) { $View.UpdateHint='已是最新版' }
+            if (!$inspect -and $status.WebFallback) { $View.UpdateHint='已是最新版 · 发布页核验' }
         }
     } catch {
-        $labels=@{proxy='代理不可用';limit='请求受限';timeout='请求超时';server='服务端异常';network='网络异常';
+        $labels=@{rollback='切换失败，已回退';proxy='代理不可用';limit='请求受限';timeout='请求超时';server='服务端异常';network='网络异常';
             disk='文件读写失败';busy='服务占用';validation='校验失败';homemenu='缺少家里电脑入口';unknown='检查失败'}
         $reason=[string]$status.Failure
         if (!$labels.ContainsKey($reason)) { $reason='unknown' }
@@ -1007,10 +1027,18 @@ function Update-ReleaseJob {
             $script:CheckFailures=[math]::Min(2,1+[int]$script:CheckFailures)
             if ($reason -in 'limit','validation','disk','busy') { $delay=60 }
             if ($reason -eq 'homemenu') { $delay=720 }
+            if ($job.Action -eq 'HotInstall' -and $reason -eq 'rollback') {
+                $script:FailedHotTag=$script:ReadyTag
+                $delay=720
+            }
             $script:NextCheck=(Get-Date).AddMinutes($delay)
         }
         $View.UpdateHint=$labels[$reason]
-        if ($script:ReadyTag -and $reason -in 'network','timeout','proxy','server','limit') {
+        if ($script:ReadyTag -and $job.Action -eq 'HotInstall' -and $reason -eq 'busy') {
+            $View.UpdateLabel="安装 $script:ReadyTag"
+            $View.UpdateSummary='等待网关空闲'
+            $View.UpdateHint='请求处理中，稍后重试'
+        } elseif ($script:ReadyTag -and $reason -in 'network','timeout','proxy','server','limit') {
             $View.UpdateLabel="安装 $script:ReadyTag"
             $View.UpdateSummary="$script:ReadyTag 已缓存"
         } else {
@@ -1018,7 +1046,9 @@ function Update-ReleaseJob {
             $View.UpdateSummary=$labels[$reason]
             $script:ReadyTag=$View.LatestTag=''
         }
-        if ($script:Installing) { Show-Notice '更新未完成' $labels[$reason] Warning }
+        if ($script:Installing -and !($job.Automatic -and $reason -eq 'busy')) {
+            Show-Notice '更新未完成' $labels[$reason] Warning
+        }
     } finally {
         Close-ScriptJob $job
         $script:ReleaseJob=$null
@@ -1214,6 +1244,17 @@ function Invoke-TrayCommand([string]$Command) {
             $Ui.Theme=$Command
             $Ui.Prepare()
         }
+        '^autohot$' {
+            if ($View.UpdateBusy) { return }
+            if ($View.AutoHot) { [IO.File]::Delete($AutoHotFile) }
+            else {
+                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $AutoHotFile))
+                $stream=[IO.File]::Open($AutoHotFile,'CreateNew','Write','None')
+                $stream.Dispose()
+            }
+            $View.AutoHot=[IO.File]::Exists($AutoHotFile)
+            Publish-View
+        }
         '^rescan$' { Start-ReleaseJob $false }
         '^update$' { Start-ReleaseJob ([bool]$script:ReadyTag) }
         '^exit$' { $timer.Stop(); $context.ExitThread() }
@@ -1260,7 +1301,8 @@ try {
 }
 
 if ($script:RestartTray) {
-    Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -WorkingDirectory $AppDir -ArgumentList @(
-        '-NoProfile','-ExecutionPolicy','Bypass','-File',('"'+(Join-Path $AppDir 'gemlatch-tray.ps1')+'"'),'-AfterUpdate'
-    )
+    $launch=@('-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',('"'+(Join-Path $AppDir 'gemlatch-tray.ps1')+'"'))
+    if (!$script:HotRestart) { $launch+='-AfterUpdate' }
+    else { $launch+=@('-ResumeGuards',('{0}{1}' -f [int]$View.GuardPair,[int]$View.GuardRemote)) }
+    Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -WorkingDirectory $AppDir -ArgumentList $launch
 }

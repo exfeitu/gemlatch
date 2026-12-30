@@ -18,6 +18,10 @@ use super::AppResult;
     subcommand_negates_reqs = true
 )]
 pub(super) struct Cli {
+    #[arg(long, hide = true, conflicts_with = "hot_worker")]
+    pub(super) hot_host: bool,
+    #[arg(long, hide = true)]
+    pub(super) hot_worker: bool,
     #[command(subcommand)]
     pub(super) command: Option<Commands>,
     /// Explicit workspace. On Windows defaults to the saved workspace or executable directory.

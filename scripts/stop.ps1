@@ -12,6 +12,7 @@ $stateFile = Join-Path $runtimeDir 'processes.json'
 $urlFile = Join-Path $runtimeDir 'current-mcp-url.txt'
 $gatewayExe = Join-Path $repoRoot 'target\release\gemlatch.exe'
 $portableExe = Join-Path $repoRoot 'gemlatch.exe'
+$relayExe = Join-Path $runtimeDir 'relay\gemlatch.exe'
 $mutex = New-Object System.Threading.Mutex($false, 'Local\GemLatchGateway')
 $locked = $false
 
@@ -91,7 +92,7 @@ try {
     foreach ($ownerId in @($listeners | Select-Object -ExpandProperty OwningProcess -Unique)) {
         $process = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
         if ($null -eq $process) { continue }
-        if ($process.ProcessName -eq 'gemlatch' -and ($process.Path -ieq $gatewayExe -or $process.Path -ieq $portableExe)) {
+        if ($process.ProcessName -eq 'gemlatch' -and $process.Path -in $gatewayExe,$portableExe,$relayExe) {
             Stop-OwnedProcess $process
         } else {
             throw "Port $Port is held by unrelated process $ownerId ($($process.ProcessName)); it was NOT stopped."

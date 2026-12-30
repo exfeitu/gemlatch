@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "gemlatch"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "axum",
  "base64",
@@ -561,6 +561,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml",
+ "tower",
  "windows-sys",
 ]
 

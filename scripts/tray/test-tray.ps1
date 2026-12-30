@@ -314,6 +314,13 @@ try {
     $opts=$ui.Root.Items['options'].DropDown
     Assert-Equal $opts.Items['rescan'].Available $true 'can still check with cached version'
     Assert-Equal $opts.Items['installed'].Hint 'v0.8.3' 'installed version'
+    Assert-Equal $opts.Items['autohot'].Checked $false 'automatic update opt-in'
+    $View.AutoHot=$View.HotReady=$View.UpdateBusy=$true
+    Publish-View
+    Assert-Equal $opts.Items['autohot'].Checked $true 'automatic update enabled'
+    Assert-Equal $opts.Items['autohot'].Enabled $false 'locked during update'
+    $View.AutoHot=$View.HotReady=$View.UpdateBusy=$false
+    Publish-View
     Assert-Equal $ui.Root.Items['options'].Hint 'v0.8.4 已下载' 'visible on first level'
     foreach ($theme in 'dark','light') {
         $ui.Theme=$theme

@@ -5,6 +5,7 @@ param(
     [string]$Workspace = $env:GEMINI_MCP_WORKSPACE,
     [int]$Port = 3006,
     [switch]$Recover,
+    [switch]$Hot,
     [ValidateRange(1,65535)][int]$NgrokApiPort = 4040,
     # Used by rotate-key.ps1. The gateway rotates atomically during startup.
     [switch]$RotateKey,
@@ -250,6 +251,9 @@ try {
     if (-not $locked) { throw 'Another gateway operation is running. Try again when it finishes.' }
 
     $gatewayExe = Get-GatewayBinary $repoRoot
+    $relayDir = Join-Path $runtimeDir 'relay'
+    $relayExe = Join-Path $relayDir 'gemlatch.exe'
+    $useRelay = $Hot -and !$EnableDelegate -and !$EnableWebLead -and $gatewayExe -ieq $portableExe
     $resolvedWorkspace = Resolve-GatewayWorkspace $repoRoot $Workspace
     if (!(Test-Path -LiteralPath $gatewayExe -PathType Leaf)) {
         throw ("Could not find the gemlatch executable. Looked for:`n" +
@@ -272,7 +276,7 @@ try {
                 if (!$owned -or $owned.StartTime.ToUniversalTime().Ticks -ne $record.StartTimeUtcTicks) { continue }
                 if (!$owned.Path -or $owned.Path -ine $record.Executable) { throw 'Unexpected process identity.' }
                 if ($role -eq 'Gateway') {
-                    if ($owned.Path -ine $gatewayExe) { throw 'Different gateway installation.' }
+                    if ($owned.Path -ine $gatewayExe -and $owned.Path -ine $relayExe) { throw 'Different gateway installation.' }
                     $gatewayProcess = $owned
                 } else { $tunnelProcess = $owned }
             }
@@ -388,6 +392,24 @@ try {
         if ($RotateKey) { $arguments += '--rotate-key' }
 
         # Both programs log to stderr. Keep stdout separate because Start-Process cannot merge them.
+        if ($useRelay) {
+            foreach ($path in $runtimeDir,$relayDir,$relayExe) {
+                if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw 'Unexpected link in gateway relay path.'
+                }
+            }
+            [void][IO.Directory]::CreateDirectory($relayDir)
+            $tmp=Join-Path $relayDir ([guid]::NewGuid().ToString('N')+'.tmp')
+            try {
+                [IO.File]::Copy($gatewayExe,$tmp)
+                if ([IO.File]::Exists($relayExe)) { [IO.File]::Replace($tmp,$relayExe,($tmp+'.old')) }
+                else { [IO.File]::Move($tmp,$relayExe) }
+            } finally {
+                foreach ($file in $tmp,($tmp+'.old')) { if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) } }
+            }
+            $gatewayExe=$relayExe
+            $arguments+='--hot-host'
+        }
         $gatewayProcess = Start-Process -FilePath $gatewayExe -ArgumentList $arguments -WorkingDirectory $repoRoot `
             -WindowStyle Hidden -RedirectStandardError $gatewayLog `
             -RedirectStandardOutput (Join-Path $runtimeDir 'gateway.stdout.log') -PassThru
@@ -400,7 +422,8 @@ try {
     $policyHeader = ([IO.File]::ReadAllText($repoAllowlist) -split '(?m)^[ \t]*\[',2)[0]
     $expectedShell = [bool]$EnableShellExec -or ($policyHeader -cmatch '(?m)^[ \t]*allow_shell_exec[ \t]*=[ \t]*true[ \t]*(?:#.*)?\r?$')
     $readinessError = 'no health response'
-    while ($timer.Elapsed.TotalSeconds -lt 5) {
+    $startupLimit=if ($useRelay) { 15 } else { 5 }
+    while ($timer.Elapsed.TotalSeconds -lt $startupLimit) {
         if ($gatewayProcess.HasExited) { throw "Gateway exited early. See $gatewayLog" }
         try {
             $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 1 -Proxy $null
@@ -412,7 +435,7 @@ try {
         } catch { $readinessError = $_.Exception.Message }
         Start-Sleep -Milliseconds 100
     }
-    if (-not $ready) { throw "Gateway health was not ready within 5 seconds: $readinessError. See $gatewayLog" }
+    if (-not $ready) { throw "Gateway health was not ready within $startupLimit seconds: $readinessError. See $gatewayLog" }
     $key = Get-PrivateKey
     if ($RotateKey -and $null -ne $previousKey -and $key -ceq $previousKey) { throw 'Key rotation did not change the key.' }
     $leadKey = $null

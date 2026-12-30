@@ -36,6 +36,7 @@ namespace GemLatch {
         public bool CanCopy, HasLog, HasTask, Login, Refreshing;
         public string Operation="", RemoteOperation="", UpdateLabel="检查更新";
         public bool UpdateBusy, GuardPair, GuardRemote;
+        public bool HotReady,AutoHot;
         public string InstalledTag="", LatestTag="", UpdateHint="", UpdateSummary="";
         public Dictionary<string,string> CompanionStates=new Dictionary<string,string>();
         public Dictionary<string,string> CompanionHints=new Dictionary<string,string>();
@@ -416,6 +417,7 @@ namespace GemLatch {
             Add(opts,"guardRemote","守护 Remote").ToolTipText="仅本次托盘会话，不更改登录启动设置";
             Rule(opts);
             Add(opts,"installed","当前版本").Enabled=false;
+            Add(opts,"autohot","空闲时自动热更新");
             Add(opts,"rescan","检查更新").Available=false;
             Add(opts,"update","检查更新");
             Rule(Root);
@@ -637,6 +639,10 @@ namespace GemLatch {
             rows["update"].AccessibleName=s.UpdateLabel+" "+s.UpdateHint;
             rows["options"].AccessibleName="托盘设置 "+s.UpdateSummary;
             rows["update"].Enabled=!s.UpdateBusy;
+            rows["autohot"].Checked=s.AutoHot;
+            rows["autohot"].Hint=s.AutoHot?"已开启":"已关闭";
+            rows["autohot"].Enabled=!s.UpdateBusy;
+            rows["autohot"].ToolTipText="仅热更新入口在线时自动安装，切换失败恢复原版本";
             var home=s.HomeState;
             Status("home",home=="local"?"unknown":home,Snapshot.HomeLabel(home),
                 "Tailscale 设备可达性，不代表各应用均已启动");
@@ -755,7 +761,7 @@ namespace GemLatch {
                     pen.Color=r.Enabled?quiet:dim;
                     g.DrawLines(pen,new[]{new Point(cx-Px(2),cy-Px(3.5f)),new Point(cx+Px(1.5f),cy),new Point(cx-Px(2),cy+Px(3.5f))});
                 }
-                if((r.Name=="login" || r.Name=="guardPair" || r.Name=="guardRemote") && r.Checked){
+                if((r.Name=="login" || r.Name=="guardPair" || r.Name=="guardRemote" || r.Name=="autohot") && r.Checked){
                     g.DrawLines(pen,new[]{new Point(Px(23),Px(14)),new Point(Px(26),Px(17)),new Point(Px(33),Px(10))});
                 }
             }
@@ -810,7 +816,7 @@ namespace GemLatch {
         }
         public bool Confirm(string key){
             if (key=="update") {
-                using(var f=Dialog(data.UpdateLabel+"？","将校验安装包并重新启动托盘。工作区、授权和密钥会保留，网关与隧道保持关闭。","安装"))
+                using(var f=Dialog(data.UpdateLabel+"？",data.HotReady?"保持隧道和 Remote 运行，等请求结束后切换网关。验证失败将恢复原版本。":"将校验安装包并重新启动托盘。工作区、授权和密钥会保留，网关与隧道保持关闭。","安装"))
                     return f.ShowDialog()==DialogResult.OK;
             }
             bool dc=key.StartsWith("dc"),stop=key.EndsWith("Stop");

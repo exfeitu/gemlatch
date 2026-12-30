@@ -29,9 +29,17 @@ def health(port):
         connection.close()
 
 
-def verify(app, cwd, marker, *args):
+def verify(app, cwd, marker, *args, hot=False):
     port = _free_port()
     exe = app / "gemlatch.exe"
+    secret = "secret.key"
+    if hot:
+        relay = app / ".runtime" / "relay"
+        relay.mkdir()
+        exe = Path(shutil.copyfile(exe, relay / exe.name))
+        secret = ".runtime/secret.key"
+        args = ("--hot-host", "--root", str(app), "--allowlist", str(app / "allowlist.toml"),
+                "--key-file", str(app / secret))
     proc = subprocess.Popen([exe, "--port", str(port), *args], cwd=cwd, env=ENV,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -42,7 +50,7 @@ def verify(app, cwd, marker, *args):
             time.sleep(.1)
         else:
             raise AssertionError("not healthy")
-        key = (app / "secret.key").read_text().strip()
+        key = (app / secret).read_text().strip()
 
         def call(name, **params):
             data = _rpc_port(port, key, "tools/call", {"name": name, "arguments": params})
@@ -50,9 +58,9 @@ def verify(app, cwd, marker, *args):
 
         assert marker in call("batch_read", items=[{"path": "marker.txt"}])
         if marker == "installed-content":
-            for rel in ["secret.key", "scripts/test.txt", "ngrok-local.yml", ".runtime/private.txt", "allowlist.toml"]:
+            for rel in [secret, "scripts/test.txt", "ngrok-local.yml", ".runtime/private.txt", "allowlist.toml"]:
                 old = (app / rel).read_text().strip()
-                private = key if rel == "secret.key" else "protected-fixture"
+                private = key if rel == secret else "protected-fixture"
                 assert private not in call("batch_read", items=[{"path": rel}])
                 call("safe_patch", edits=[{"path": rel, "old_str": private, "new_str": "modified"}])
                 assert (app / rel).read_text().strip() == old
@@ -78,6 +86,7 @@ def check(exe, base):
     for directory, marker in [(app, "installed-content"), (cwd, "shortcut-content"), (selected, "chosen-content")]:
         (directory / "marker.txt").write_text(marker)
     verify(app, cwd, "installed-content")
+    verify(app, cwd, "installed-content", hot=True)
     last = runtime / "last-workspace.txt"
     last.write_text(str(selected))
     verify(app, cwd, "chosen-content")

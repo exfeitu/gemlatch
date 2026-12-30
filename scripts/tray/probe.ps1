@@ -221,6 +221,9 @@ function Get-TrayProbe($Config) {
     try { $ledger = [IO.File]::ReadAllText((Join-Path $runtime 'processes.json')) | ConvertFrom-Json -ErrorAction Stop } catch { }
     $result = [ordered]@{ Gateway='off'; Tunnel='off'; Remote='unknown'; Version=''; Tools=0; Processes=0; Origin=''; CanCopy=$false; HasLog=$false; CompanionStates=@{}; CompanionHints=@{} }
     $health = Read-LocalJson $Config.Port 'health'
+    $result.HotReady = ($health.status -eq 'ok' -and $health.delegate -eq $false -and
+        $health.web_lead -eq $false -and $ledger.Gateway.Executable -ieq (Join-Path $runtime 'relay\gemlatch.exe') -and
+        (Test-RecordedProcess $ledger.Gateway 'gemlatch'))
     if ($health.status -eq 'ok' -and $health.version -match '^\d+\.\d+\.\d+[-+.a-zA-Z0-9]*$' -and $health.tools -match '^\d+$') {
         $result.Gateway = 'online'
         $result.Version = $health.version

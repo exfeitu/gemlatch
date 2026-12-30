@@ -21,6 +21,8 @@ use tokio_util::sync::CancellationToken;
 mod auth;
 #[path = "main/cli.rs"]
 mod cli;
+#[path = "main/hot.rs"]
+mod hot;
 #[path = "main/managed.rs"]
 mod managed;
 #[path = "main/portable.rs"]
@@ -80,6 +82,9 @@ fn ensure_path_outside_root(root: &Path, target: &Path) -> AppResult<()> {
 }
 
 async fn run(cli: Cli) -> AppResult<()> {
+    if cli.hot_host {
+        return hot::serve(cli).await;
+    }
     if !(1..=gemlatch::task_bus::MAX_CONCURRENT_TASKS).contains(&cli.max_global_workers) {
         return Err(io::Error::other(format!(
             "--max-global-workers must be between 1 and {}",
@@ -93,10 +98,14 @@ async fn run(cli: Cli) -> AppResult<()> {
     if !matches!(cli.host.as_str(), "127.0.0.1" | "localhost") {
         return Err(io::Error::other("--host must be exactly 127.0.0.1 or localhost").into());
     }
-    let exe_dir = std::fs::canonicalize(std::env::current_exe()?)?
+    let mut exe_dir = std::fs::canonicalize(std::env::current_exe()?)?
         .parent()
         .ok_or_else(|| io::Error::other("executable has no parent directory"))?
         .to_path_buf();
+    if cli.hot_worker {
+        exe_dir = hot::installation(&exe_dir, true)?;
+        hot::wait_for_activation().await?;
+    }
     // Portable discovery belongs to the Windows launchers. Keep the original
     // explicit-root contract for other platforms.
     let root = if cfg!(windows) {
@@ -175,8 +184,13 @@ async fn run(cli: Cli) -> AppResult<()> {
         enable_delegate,
         allow_read_image,
     };
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
-    let address = listener.local_addr()?;
+    let (listener, address) = if cli.hot_worker {
+        (None, SocketAddr::from((Ipv4Addr::LOCALHOST, cli.port)))
+    } else {
+        let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
+        let address = socket.local_addr()?;
+        (Some(socket), address)
+    };
     let key = load_key(&key_file, cli.rotate_key)?;
     let mut redaction_keys = vec![key.as_str().to_owned()];
     let lead_key = if cli.enable_web_lead {
@@ -285,6 +299,9 @@ async fn run(cli: Cli) -> AppResult<()> {
             "sandbox"
         },
     );
+    let Some(listener) = listener else {
+        return hot::worker(router).await;
+    };
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),

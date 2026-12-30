@@ -19,8 +19,11 @@ public sealed class ReleaseUpdate {
     readonly IWebProxy proxy;
     // Only bounded status fields cross the PowerShell runspace boundary.
     public System.Collections.IDictionary Progress;
+    public int RelayPid;
     void Report(string key,object value) { if (Progress!=null) Progress[key]=value; }
     public static string Failure(Exception error) {
+        if (error is GatewayBusy) return "busy";
+        if (error is SwitchFailed) return "rollback";
         if (error is HomeMenuUnavailable) return "homemenu";
         var web=error as WebException;
         if (web!=null) {
@@ -86,10 +89,13 @@ public sealed class ReleaseUpdate {
                 int code = (int)response.StatusCode;
                 if (code==301 || code==302 || code==303 || code==307 || code==308) {
                     uri = new Uri(uri, response.Headers["Location"]);
+                    if (source==Releases+"latest")
+                        return System.Text.Encoding.ASCII.GetBytes(LatestTag(uri));
+                    Require(api || package || source.EndsWith("/SHA256SUMS.txt",StringComparison.Ordinal));
                     ValidateHop(uri,api);
                     continue;
                 }
-                Require(code == 200 && response.ContentLength <= limit);
+                Require(source!=Releases+"latest" && code == 200 && response.ContentLength <= limit);
                 using (var input = response.GetResponseStream())
                 using (var output = new MemoryStream()) {
                     byte[] buf = new byte[65536];
@@ -106,6 +112,40 @@ public sealed class ReleaseUpdate {
         throw new InvalidDataException();
     }
     public class Asset { public string name, browser_download_url, digest; public int size; }
+    // GitHub's own latest-release redirect excludes drafts and prereleases.
+    // Never scrape release notes, use a mirror, or forward a GitHub credential.
+    static string LatestTag(Uri location) {
+        Require(location.AbsoluteUri.StartsWith(Releases+"tag/",StringComparison.Ordinal));
+        string tag=location.AbsoluteUri.Substring((Releases+"tag/").Length);
+        ParseTag(tag);
+        return tag;
+    }
+    static Asset WebAsset(string html,string tag,string name,int limit) {
+        ParseTag(tag);
+        string path="/"+Repo+"/releases/download/"+tag+"/"+name;
+        string digest=null;
+        foreach(var row in html.Split(new[]{"</li>"},StringSplitOptions.None)) {
+            string href="href=\""+path+"\"";
+            int first=row.IndexOf(href,StringComparison.Ordinal);
+            if (first<0) continue;
+            Require(first==row.LastIndexOf(href,StringComparison.Ordinal));
+            var matches=Regex.Matches(row,@">sha256:([0-9a-f]{64})</span>");
+            Require(digest==null && matches.Count==1);
+            digest="sha256:"+matches[0].Groups[1].Value;
+        }
+        Require(digest!=null);
+        return new Asset{name=name,browser_download_url="https://github.com"+path,digest=digest,size=limit};
+    }
+    Release WebRelease(Version current) {
+        string tag=System.Text.Encoding.ASCII.GetString(Fetch(Releases+"latest",8192));
+        var release=new Release{tag_name=tag,html_url=Releases+"tag/"+tag,draft=false,prerelease=false};
+        if (ParseTag(tag)>current) {
+            string html=System.Text.Encoding.UTF8.GetString(Fetch(Releases+"expanded_assets/"+tag,2097152));
+            release.assets=new[]{WebAsset(html,tag,Package(tag)+".zip",MaxZip),
+                                  WebAsset(html,tag,"SHA256SUMS.txt",65536)};
+        }
+        return release;
+    }
     public class Release { public string tag_name, html_url; public bool? draft, prerelease; public Asset[] assets; }
     static string Hash(byte[] data) {
         using (var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(data)).Replace("-","").ToLowerInvariant();
@@ -126,10 +166,11 @@ public sealed class ReleaseUpdate {
     static bool Valid(Asset asset, byte[] data) {
         return data.Length==asset.size && "sha256:"+Hash(data)==asset.digest;
     }
-    byte[] Download(Asset asset) {
+    byte[] Download(Asset asset,bool bounded=false) {
         bool package=asset.name.EndsWith(".zip",StringComparison.Ordinal);
         if (package) Report("Percent",0);
         byte[] data = Fetch(asset.browser_download_url,asset.size,package);
+        if (bounded) asset.size=data.Length;
         Require(Valid(asset,data));
         return data;
     }
@@ -217,8 +258,20 @@ public sealed class ReleaseUpdate {
             }
             Version current=BinaryVersion(exe);
             Report("Current","v"+current);
-            var json=System.Text.Encoding.UTF8.GetString(Fetch(Api,2097152));
-            Release r=new JavaScriptSerializer().Deserialize<Release>(json);
+            Release r;
+            bool web=false;
+            try {
+                var json=System.Text.Encoding.UTF8.GetString(Fetch(Api,2097152));
+                r=new JavaScriptSerializer().Deserialize<Release>(json);
+            } catch(WebException error) {
+                var response=error.Response as HttpWebResponse;
+                if (response==null || ((int)response.StatusCode!=429 &&
+                    ((int)response.StatusCode!=403 || response.Headers["X-RateLimit-Remaining"]!="0"))) throw;
+                response.Dispose();
+                web=true;
+                Report("WebFallback",true);
+                r=WebRelease(current);
+            }
             string tag=r.tag_name;
             Require(r.draft==false && r.prerelease==false && r.html_url==Releases+"tag/"+tag);
             if (ParseTag(tag)<=current) {
@@ -231,13 +284,13 @@ public sealed class ReleaseUpdate {
             if (install) Require(expected==tag);
             Asset zip=Find(r,Package(tag)+".zip",MaxZip);
             Asset sums=Find(r,"SHA256SUMS.txt",65536);
-            string manifest=System.Text.Encoding.ASCII.GetString(Download(sums));
+            string manifest=System.Text.Encoding.ASCII.GetString(Download(sums,web));
             string[] lines=Array.FindAll(manifest.Replace("\r","").Split('\n'),x=>x.EndsWith(zip.name,StringComparison.Ordinal));
             Require(lines.Length==1 && lines[0]==zip.digest.Substring(7)+"  "+zip.name);
             string path=Local(cache,zip.name);
-            byte[] bytes=File.Exists(path) && new FileInfo(path).Length==zip.size ? File.ReadAllBytes(path) : null;
-            if (bytes==null || !Valid(zip,bytes)) {
-                bytes=Download(zip);
+            byte[] bytes=File.Exists(path) && new FileInfo(path).Length<=zip.size ? File.ReadAllBytes(path) : null;
+            if (bytes==null || !(web ? "sha256:"+Hash(bytes)==zip.digest : Valid(zip,bytes))) {
+                bytes=Download(zip,web);
                 string temp=Local(cache,Guid.NewGuid().ToString("N")+".part");
                 try {
                     File.WriteAllBytes(temp,bytes);
@@ -247,7 +300,7 @@ public sealed class ReleaseUpdate {
             Report("Percent",100);
             CheckTrayCompatibility(root,tag,bytes);
             Remember(cache,tag,zip);
-            if (install) Apply(root,cache,tag,bytes);
+            if (install) ApplyWithRelay(root,cache,tag,bytes,RelayPid);
             return tag;
         }
     }
@@ -365,6 +418,26 @@ public sealed class ReleaseUpdate {
         throw new HomeMenuUnavailable();
     }
     static void Apply(string root,string cache,string tag,byte[] bytes) {
+        ApplyWithRelay(root,cache,tag,bytes,0);
+    }
+    sealed class SwitchFailed : Exception {}
+    sealed class GatewayBusy : Exception {}
+    static void Handoff(string pending,int pid,string previous,string next,string tag) {
+        string message=pid+" "+previous+" "+next+" "+tag.Substring(1);
+        string tmp=Local(pending,"switch.tmp");
+        File.WriteAllText(tmp,message);
+        File.Move(tmp,Local(pending,"switch"));
+        var watch=Stopwatch.StartNew();
+        while (watch.Elapsed.TotalSeconds<35) {
+            if (File.Exists(Local(pending,"busy"))) throw new GatewayBusy();
+            if (File.Exists(Local(pending,"rejected"))) break;
+            string ack=Local(pending,"accepted");
+            if (File.Exists(ack) && File.ReadAllText(ack)==message) return;
+            System.Threading.Thread.Sleep(50);
+        }
+        throw new SwitchFailed();
+    }
+    static void ApplyWithRelay(string root,string cache,string tag,byte[] bytes,int relayPid) {
         CheckTrayCompatibility(root,tag,bytes);
         string pending=Local(cache,"pending");
         Directory.CreateDirectory(pending);
@@ -372,6 +445,7 @@ public sealed class ReleaseUpdate {
             Extract(bytes,tag,Local(pending,"stage"));
             string exe=Local(root,"gemlatch.exe");
             Require(ParseTag(tag)>BinaryVersion(exe));
+            string previous=relayPid>0 ? Hash(File.ReadAllBytes(exe)) : "";
             for (int i=0;i<Files.Length;i++) {
                 string rel=Files[i], src=Local(pending,"stage/"+rel);
                 if (!File.Exists(src)) continue;
@@ -386,6 +460,7 @@ public sealed class ReleaseUpdate {
                 }
             }
             Require(BinaryVersion(exe)==ParseTag(tag));
+            if (relayPid>0) Handoff(pending,relayPid,previous,Hash(File.ReadAllBytes(exe)),tag);
             File.WriteAllText(Local(pending,"committed"),tag);
         } catch {
             Recover(root,pending);

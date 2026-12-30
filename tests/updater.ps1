@@ -46,6 +46,17 @@ try {
         'https://release-assets.githubusercontent.com.evil.invalid/d','https://name@objects.githubusercontent.com/d',
         'https://objects.githubusercontent.com:8080/d') { Reject { $engine::ValidateHop($url,$false) } }
     Reject { $engine::ValidateHop('https://api.github.com/repos/other/gemlatch/releases/latest',$true) }
+    $latest=$engine.GetMethod('LatestTag',[Reflection.BindingFlags]'NonPublic,Static')
+    foreach ($url in 'https://github.com/other/gemlatch/releases/tag/v1.2.4',
+             'https://github.com/exfeitu/gemlatch/releases/tag/v1.2.4-rc',
+             'https://github.com/exfeitu/gemlatch/releases/tag/v1.2.4?extra') {
+        Reject { $latest.Invoke($null,@([uri]$url)) }
+    }
+    $webAsset=$engine.GetMethod('WebAsset',[Reflection.BindingFlags]'NonPublic,Static')
+    $row='<li><a href="/exfeitu/gemlatch/releases/download/v1.2.4/SHA256SUMS.txt"></a><span>sha256:'+('a'*64)+'</span></li>'
+    foreach ($html in ($row+$row),$row.Replace('sha256:','sha1:'),$row.Replace('v1.2.4','v1.2.3')) {
+        Reject { $webAsset.Invoke($null,@($html,'v1.2.4','SHA256SUMS.txt',65536)) }
+    }
     $asset=[GemLatch.ReleaseUpdate+Asset]::new()
     $asset.size=2
     $asset.digest='sha256:'+('0'*64)
@@ -121,6 +132,35 @@ try {
     Start-ReleaseJob $false
     Finish-Check
     if ($ReadyTag -or $Summary -ne 'update failed validation') { throw 'Invalid update must not stay ready' }
+    $view.HotReady=$true
+    $view.AutoHot=$true
+    $autoTest='param($InstallRoot,$Action,$ExpectedTag,$ProgressState)
+        if($Action -eq "HotInstall" -and $ExpectedTag -eq "v1.2.4"){$ProgressState.Failure="rollback";throw "rollback"}
+        [pscustomobject]@{Tag="v1.2.4";Installed=$false}'
+    [IO.File]::WriteAllText("$root\scripts\update.ps1",$autoTest)
+    Start-ReleaseJob $false
+    Finish-Check
+    if (!$AutoHotPending) { throw 'Did not schedule a verified upgrade' }
+    [IO.File]::WriteAllText("$root\scripts\update.ps1",$autoTest.Replace('rollback','busy'))
+    $Notice=''
+    Update-ReleaseJob
+    Finish-Check
+    if ($Notice -or $FailedHotTag -or $ReadyTag -ne 'v1.2.4' -or [math]::Round(($NextCheck-(Get-Date)).TotalMinutes) -ne 60) {
+        throw 'A busy gateway should defer silently and keep the cached tag'
+    }
+    [IO.File]::WriteAllText("$root\scripts\update.ps1",$autoTest)
+    Start-ReleaseJob $false
+    Finish-Check
+    Update-ReleaseJob
+    if ($ReleaseJob.Action -ne 'HotInstall') { throw 'Wrong live install mode' }
+    Finish-Check
+    if ($FailedHotTag -ne 'v1.2.4' -or $NextCheck -lt (Get-Date).AddHours(11)) { throw 'Rollback backoff lost' }
+    Start-ReleaseJob $false
+    Finish-Check
+    if ($AutoHotPending) { throw 'Failed version was retried automatically' }
+    $view.AutoHot=$false
+    Start-ReleaseJob $true -Automatic
+    if ($ReleaseJob) { throw 'Hot update without opt-in' }
     $laptop='{"Custom":"fixture","HomeComputer":{"SshAlias":"demo"}}'
     [IO.File]::WriteAllText($cfgPath,$laptop)
     foreach ($case in @({$again.Inspect($root)},{Apply-Zip $bytes})) {

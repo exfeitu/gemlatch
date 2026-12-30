@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Download','Install','Repair','Inspect')][string]$Action='Download',
+    [ValidateSet('Download','Install','HotInstall','Repair','Inspect')][string]$Action='Download',
     [string]$InstallRoot,
     [string]$ExpectedTag,
     [System.Collections.IDictionary]$ProgressState
@@ -12,8 +12,10 @@ if (!('GemLatch.ReleaseUpdate' -as [type])) {
 }
 if (!$InstallRoot) { $InstallRoot=Split-Path -Parent $PSScriptRoot }
 $InstallRoot=(Resolve-Path -LiteralPath $InstallRoot).ProviderPath
-$install=$Action -eq 'Install'
+$hot=$Action -eq 'HotInstall'
+$install=$hot -or $Action -eq 'Install'
 $locked=$false
+$client=$null
 $gate=[Threading.Mutex]::new($false,'Local\GemLatchGateway')
 try {
     if ($install -or $Action -eq 'Repair') {
@@ -21,20 +23,36 @@ try {
         try { $locked=$gate.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
         if (!$locked) { throw 'Gateway operation in progress.' }
         $ledger=Join-Path $InstallRoot '.runtime\processes.json'
-        if (Test-Path -LiteralPath $ledger) {
+        if ($hot) {
+            $pair=[IO.File]::ReadAllText($ledger) | ConvertFrom-Json
+            $relay=Join-Path $InstallRoot '.runtime\relay\gemlatch.exe'
+            $record=$pair.Gateway
+            $hostProcess=Get-Process -Id ([int]$record.Id) -ErrorAction Stop
+            if ($pair.enable_delegate -or $pair.enable_web_lead -or $record.Executable -ine $relay -or
+                $hostProcess.Path -ine $relay -or $hostProcess.StartTime.ToUniversalTime().Ticks -ne $record.StartTimeUtcTicks -or
+                (Test-Path -LiteralPath (Join-Path $InstallRoot '.runtime\updates\pending'))) {
+                throw 'Not a live relay installation.'
+            }
+        } elseif (Test-Path -LiteralPath $ledger) {
             $pair=[IO.File]::ReadAllText($ledger) | ConvertFrom-Json
             foreach ($entry in $pair.Gateway,$pair.Tunnel) {
                 if ($entry -and (Get-Process -Id $entry.Id -ErrorAction SilentlyContinue)) { throw 'Stop the managed pair first.' }
             }
         }
         $exe=Join-Path $InstallRoot 'gemlatch.exe'
-        if (Get-Process -Name gemlatch -ErrorAction SilentlyContinue | Where-Object { !$_.Path -or $_.Path -eq $exe }) { throw 'Gateway still active.' }
+        foreach ($p in Get-Process -Name gemlatch -ErrorAction SilentlyContinue) {
+            # A concurrent --version check can exit between enumeration and Path.
+            $path=$p.Path
+            if (!$path -and !(Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { continue }
+            if (!$path -or $path -eq $exe) { throw 'Gateway still active.' }
+        }
     }
     if ($Action -eq 'Repair') {
         [GemLatch.ReleaseUpdate]::Repair($InstallRoot)
         return
     }
     $client=[GemLatch.ReleaseUpdate]::new()
+    if ($hot) { $client.RelayPid=$hostProcess.Id }
     $client.Progress=$ProgressState
     $tag=if ($Action -eq 'Inspect') { $client.Inspect($InstallRoot) } else { $client.Run($InstallRoot,$install,$ExpectedTag) }
     [pscustomobject]@{Tag=$tag;Installed=$install;Routes=$client.Routes.ToArray()}

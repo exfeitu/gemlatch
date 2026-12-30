@@ -254,10 +254,24 @@ impl AllowlistExecutor {
             // and only when the caller enforces that exact path as protected.
             let canonical = fs::canonicalize(config_path.as_ref())?;
             let workspace = fs::canonicalize(root.as_ref())?;
+            let exe = fs::canonicalize(std::env::current_exe()?)?;
+            // The portable relay runs its worker in a private per-image
+            // directory. Require both the resolved layout and the full
+            // protected runtime tree, not a flag supplied by the caller.
+            let runtime = workspace.join(".runtime");
+            let worker = exe.file_name().is_some_and(|n| n == "gemlatch.exe")
+                && controls.contains(&exe)
+                && controls.contains(&runtime)
+                && exe.parent().is_some_and(|dir| {
+                    dir.parent() == Some(runtime.join("relay").as_path())
+                        && dir
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with("worker-"))
+                });
             if !cfg!(windows)
                 || canonical != workspace.join("allowlist.toml")
                 || !controls.contains(&canonical)
-                || fs::canonicalize(std::env::current_exe()?)?.parent() != Some(workspace.as_path())
+                || (!worker && exe.parent() != Some(workspace.as_path()))
             {
                 Self::ensure_outside_root(root.as_ref(), config_path.as_ref())?;
             }

@@ -1,5 +1,12 @@
 # Changelog / 更新说明
 
+## 0.8.6 (2026-12-30)
+
+- Windows 便携版托盘启动的普通网关可保留监听端口和隧道，空闲时切换已校验的工作进程。默认手动确认，可选自动热更新。首次从旧版迁移仍需要一次停机。
+- 交接时检查工作区、权限、版本和 MCP 初始化。切换失败会恢复旧版，已有请求不会被重放。原有本机配置、家里电脑菜单和 Remote 保留。
+- GitHub API 配额耗尽时，从同仓库正式发布页核验版本及附件摘要，仍需通过清单和包校验。
+- The Windows portable tray supports opt-in idle gateway updates with a stable listener, activation checks and rollback. GitHub API rate limits can fall back to verified release assets on the same repository.
+
 ## 0.8.5 (2026-12-29)
 
 - Windows 托盘可选「家里电脑」菜单。按 Tailscale 设备身份确认在线状态，展开后分别检查 FileBrowser、HAPI、VS Code Remote-SSH、SSH 和三个共享盘。没有配置时隐藏入口。
