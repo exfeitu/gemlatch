@@ -1,5 +1,11 @@
 # Changelog / 更新说明
 
+## 0.8.7 (2027-01-01)
+
+- Windows 托盘首次开启“登录时启动托盘”时，自动创建当前用户的登录任务。关闭后保留任务，再开启时复用。
+- 任务使用普通权限和普通优先级，允许电池供电。后台核对登录任务状态，同名冲突时不覆盖其他任务。此开关不改写网关、隧道和 Remote 的自启配置。
+- The Windows tray can now create a per-user logon task on first enable, verify changes and reuse the task without changing service preferences.
+
 ## 0.8.6 (2026-12-30)
 
 - Windows 便携版托盘启动的普通网关可保留监听端口和隧道，空闲时切换已校验的工作进程。默认手动确认，可选自动热更新。首次从旧版迁移仍需要一次停机。
