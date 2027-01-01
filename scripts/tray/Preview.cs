@@ -9,7 +9,7 @@ using GemLatch;
 static class Preview {
     static string[] names={"online","offline","starting","local","alert","unverified","lost"};
     static Snapshot Sample(int i){
-        var s=new Snapshot{Stamp="14:32:08",Tools=9,Version="0.8.1",HasTask=true,Login=true,HasLog=true};
+        var s=new Snapshot{Stamp="14:32:08",Tools=9,Version="0.8.1",Login=true,HasLog=true};
         s.Gateway=new[]{"online","off","starting","online","error","online","online"}[i];
         s.Tunnel=new[]{"online","off","starting","off","online","online","lost"}[i];
         s.Remote=new[]{"online","off","connecting","off","lost","unverified","error"}[i];

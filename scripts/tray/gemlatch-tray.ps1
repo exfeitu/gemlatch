@@ -637,13 +637,109 @@ $notify.Visible = $true
 
 
 $Ui.Attach($notify)
-try {
-    $script:Task = Get-ScheduledTask -ErrorAction Stop | Where-Object {
-        @($_.Actions | Where-Object { $_.Arguments -match '(?i)(?:^|[\\/])gemlatch-tray\.ps1(?=["\s]|$)' }).Count -gt 0
-    } | Select-Object -First 1
-    $View.HasTask = [bool]$Task
-    $View.Login = $Task -and $Task.State -ne 'Disabled'
-} catch { Write-Log 'login task unavailable' }
+
+# Runs in a separate PowerShell runspace. Re-read the task on each click:
+# it may have been removed, disabled or replaced since the tray started.
+function Invoke-LoginTask {
+    param([string]$Entry, [ValidateSet('Read','Enable','Disable')][string]$Action,
+          [string]$Name='GemLatch Tray')
+    $ErrorActionPreference='Stop'
+    $entryPath=(Get-Item -LiteralPath $Entry).FullName
+    $exe="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+    $user=$identity.Name
+    $sid=$identity.User.Value
+    function Test-LoginUser([string]$Account) {
+        if (!$Account) { return $false }
+        if ($Account -in $user,$sid) { return $true }
+        # Task Scheduler can return a local account without its machine name.
+        try { return [Security.Principal.NTAccount]::new($Account).Translate([Security.Principal.SecurityIdentifier]).Value -eq $sid }
+        catch { return $false }
+    }
+    function Test-LoginTask($Item) {
+        if ($Item.Actions.Count -ne 1 -or $Item.Triggers.Count -ne 1) { return $false }
+        $command=$Item.Actions[0]
+        $trigger=$Item.Triggers[0]
+        if ($command.Execute -notin $exe,'powershell.exe','powershell' -or
+            $command.Arguments -notmatch '(?i)(?:^|\s)-File\s+(?:"([^"]+)"|(\S+))\s*$') { return $false }
+        $target=if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+        return $target -ieq $entryPath -and
+            $trigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $trigger.Enabled -and
+            (Test-LoginUser $trigger.UserId) -and (Test-LoginUser $Item.Principal.UserId) -and
+            $Item.Principal.LogonType -eq 'Interactive' -and $Item.Principal.RunLevel -eq 'Limited'
+    }
+    $tasks=@(Get-ScheduledTask)
+    $owned=@($tasks | Where-Object { $_.Actions.Arguments -like '*gemlatch-tray.ps1*' -and (Test-LoginTask $_) })
+    if ($owned.Count -gt 1) { return 'conflict' }
+    $item=$owned[0]
+    if (!$item) {
+        if ($tasks | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $Name }) { return 'conflict' }
+        if ($Action -ne 'Enable') { return 'off' }
+        $arguments='-NoLogo -NoProfile -NonInteractive -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$entryPath+'"'
+        $launch=New-ScheduledTaskAction -Execute $exe -Argument $arguments -WorkingDirectory (Split-Path -Parent $entryPath)
+        $atLogin=New-ScheduledTaskTrigger -AtLogOn -User $user
+        $account=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        $settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([timespan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
+        # Normal priority avoids starving the gateway during CPU-heavy logons.
+        $settings.Priority=5
+        $definition=New-ScheduledTask -Action $launch -Trigger $atLogin -Principal $account -Settings $settings -Description 'Start the GemLatch tray when this user signs in.'
+        $item=Register-ScheduledTask -TaskName $Name -TaskPath '\' -InputObject $definition
+    } elseif ($Action -eq 'Read') {
+        if ($item.Settings.Enabled) { return 'on' }
+        return 'off'
+    } elseif ($Action -eq 'Enable' -and !$item.Settings.Enabled) {
+        $item | Enable-ScheduledTask | Out-Null
+    } elseif ($Action -eq 'Disable' -and $item.Settings.Enabled) {
+        $item | Disable-ScheduledTask | Out-Null
+    }
+    $saved=Get-ScheduledTask -TaskPath $item.TaskPath -TaskName $item.TaskName
+    if (!(Test-LoginTask $saved) -or $saved.Settings.Enabled -ne ($Action -eq 'Enable')) {
+        throw 'Login task verification failed.'
+    }
+    if ($saved.Settings.Enabled) { return 'on' }
+    return 'off'
+}
+
+function Start-LoginJob([string]$Action) {
+    if ($script:LoginWorker) { return }
+    $script:LoginWorker=[powershell]::Create()
+    try {
+        $entry=Join-Path $AppDir 'gemlatch-tray.ps1'
+        $null=$LoginWorker.AddScript(${function:Invoke-LoginTask}.ToString()).AddArgument($entry).AddArgument($Action)
+        $script:LoginPending=$LoginWorker.BeginInvoke()
+        $View.LoginBusy=$true
+        $View.LoginHint=if ($Action -eq 'Read') { '检测中…' } else { '设置中…' }
+    } catch {
+        $LoginWorker.Dispose()
+        $script:LoginWorker=$null
+        $View.LoginHint='点击重查'
+        Write-Log 'login task unavailable'
+    }
+    Publish-View
+}
+
+function Update-LoginJob {
+    if (!$script:LoginWorker -or !$script:LoginPending.IsCompleted) { return }
+    try {
+        $result=$LoginWorker.EndInvoke($LoginPending) | Select-Object -Last 1
+        if ($result -eq 'conflict') {
+            $View.LoginHint='任务冲突'
+            Show-Notice '登录启动任务冲突' '请检查任务计划程序中的同名或重复任务。未覆盖现有任务。' Warning
+        } elseif ($result -in 'on','off') {
+            $View.Login=$result -eq 'on'
+            $View.LoginHint=''
+        } else { throw 'No task state' }
+    } catch {
+        $View.LoginHint='点击重查'
+        Write-Log 'login task unavailable'
+        Show-Notice '无法确认登录启动状态' '请检查任务计划程序和当前用户权限，然后点击登录启动重查。' Warning
+    } finally {
+        $LoginWorker.Dispose()
+        $script:LoginWorker=$script:LoginPending=$null
+        $View.LoginBusy=$false
+        Publish-View
+    }
+}
 
 function Sync-Guards {
     # A session override never changes startup policy or adopts an idle service.
@@ -1233,11 +1329,9 @@ function Invoke-TrayCommand([string]$Command) {
             Publish-View
         }
         '^login$' {
-            if (-not $Task) { return }
-            if ($View.Login) { $Task | Disable-ScheduledTask -ErrorAction Stop | Out-Null }
-            else { $Task | Enable-ScheduledTask -ErrorAction Stop | Out-Null }
-            $View.Login = -not $View.Login
-            Publish-View
+            if ($View.LoginHint) { Start-LoginJob Read }
+            elseif ($View.Login) { Start-LoginJob Disable }
+            else { Start-LoginJob Enable }
         }
         '^(dark|light|system)$' {
             [IO.File]::WriteAllText($ThemeFile,$Command)
@@ -1276,11 +1370,12 @@ $Ui.add_ActivatePanel({
 $timer = [Windows.Forms.Timer]::new()
 $timer.Interval = 180
 $timer.add_Tick({
-    try { if (!$Ui.Suspended) { Update-Tray; Update-ReleaseJob; Update-HomeComputer; Update-HomeServices } }
+    try { if (!$Ui.Suspended) { Update-Tray; Update-LoginJob; Update-ReleaseJob; Update-HomeComputer; Update-HomeServices } }
     catch { Write-Log ('tick failed at {0}' -f $_.InvocationInfo.ScriptLineNumber) }
 })
 try {
     Write-Log 'tray started'
+    Start-LoginJob Read
     Start-ReleaseJob $false -Inspect
     Publish-View
     Update-Tray
@@ -1294,6 +1389,7 @@ try {
     foreach ($icon in $Icons.Values) { $icon.Dispose() }
     if ($script:HomeWorker) { $script:HomeWorker.Dispose() }
     if ($script:DetailsWorker) { $script:DetailsWorker.Dispose() }
+    if ($script:LoginWorker) { $script:LoginWorker.Dispose() }
     $probeWorker.Dispose()
     $context.Dispose()
     $mutex.ReleaseMutex()

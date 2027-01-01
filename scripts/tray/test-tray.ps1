@@ -312,6 +312,39 @@ try {
     $View.UpdateSummary='v0.8.4 已下载'
     Publish-View
     $opts=$ui.Root.Items['options'].DropDown
+    # Simulate only the scheduler boundary, including a failed write. Exercise
+    # the actual asynchronous menu handler without registering a real task.
+    function Invoke-LoginTask {
+        param($Entry,$Action)
+        if ($Action -eq 'Enable') { 'on' } else { 'off' }
+    }
+    function Finish-LoginTest {
+        if (!$script:LoginPending.AsyncWaitHandle.WaitOne(15000)) { throw 'Login job timeout' }
+        Update-LoginJob
+    }
+    $login=$opts.Items['login']
+    Start-LoginJob Read
+    Finish-LoginTest
+    Assert-Equal $login.Enabled $true 'missing login task can be created'
+    Assert-Equal $login.Hint '已关闭' 'absent task is not enabled'
+    Invoke-TrayCommand login
+    Assert-Equal $login.Enabled $false 'no duplicate registration while busy'
+    Assert-Equal $login.Checked $false 'no optimistic success'
+    Finish-LoginTest
+    Assert-Equal $login.Checked $true 'confirmed enable'
+    Assert-Equal $login.Hint '已开启' 'active login task label'
+    Invoke-TrayCommand login
+    Finish-LoginTest
+    Assert-Equal $login.Checked $false 'confirmed disable'
+    function Invoke-LoginTask { throw 'simulated permissions failure' }
+    Invoke-TrayCommand login
+    Finish-LoginTest
+    Assert-Equal $login.Checked $false 'failed creation stays off'
+    Assert-Equal $login.Hint '点击重查' 'failed check can be retried'
+    function Invoke-LoginTask { param($Entry,$Action) if ($Action -eq 'Read') { 'off' } else { throw 'unexpected mutation' } }
+    Invoke-TrayCommand login
+    Finish-LoginTest
+    Assert-Equal $login.Hint '已关闭' 'retry only checks state'
     Assert-Equal $opts.Items['rescan'].Available $true 'can still check with cached version'
     Assert-Equal $opts.Items['installed'].Hint 'v0.8.3' 'installed version'
     Assert-Equal $opts.Items['autohot'].Checked $false 'automatic update opt-in'

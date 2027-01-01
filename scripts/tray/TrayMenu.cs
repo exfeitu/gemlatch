@@ -33,7 +33,8 @@ namespace GemLatch {
         public string HomeState="checking";
         public readonly Dictionary<string,string> HomeServices=new Dictionary<string,string>();
         public int Port=13006, ApiPort=4040, Tools, Processes;
-        public bool CanCopy, HasLog, HasTask, Login, Refreshing;
+        public bool CanCopy, HasLog, Login, LoginBusy, Refreshing;
+        public string LoginHint="";
         public string Operation="", RemoteOperation="", UpdateLabel="检查更新";
         public bool UpdateBusy, GuardPair, GuardRemote;
         public bool HotReady,AutoHot;
@@ -692,9 +693,12 @@ namespace GemLatch {
             rows["public"].Hint=s.Tunnel=="online"?"":"暂无地址";
             rows["panel"].ToolTipText="127.0.0.1:"+s.ApiPort;
             rows["refresh"].ToolTipText=String.IsNullOrEmpty(s.Stamp)?"立即刷新":"上次检测 "+s.Stamp;
-            rows["login"].Enabled=s.HasTask;
-            rows["login"].Hint=!s.HasTask?"未配置":"";
-            rows["login"].Checked=s.HasTask && s.Login;
+            var login=rows["login"];
+            login.Enabled=!s.LoginBusy;
+            login.Hint=String.IsNullOrEmpty(s.LoginHint)?(s.Login?"已开启":"已关闭"):s.LoginHint;
+            login.Checked=s.Login;
+            login.AccessibleName=login.Text+" "+login.Hint;
+            login.ToolTipText="首次开启会为当前用户创建登录任务，不改变网关、隧道或 Remote 的启动设置。";
             foreach(var mode in new[]{"system","light","dark"})rows[mode].Checked=Theme==mode;
             rows["dcLog"].Enabled=s.HasLog;
             foreach(var m in menus)m.Invalidate();

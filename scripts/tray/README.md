@@ -25,7 +25,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\tray\gemlatch-tray.p
 powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File .\scripts\tray\gemlatch-tray.ps1
 ```
 
-原有入口为 `gemlatch-tray.ps1`，与 `TrayMenu.cs`、`probe.ps1`、`render-icons.ps1`、`notifications.ps1` 放在一起。实际启动会按现有 `config.json` 执行自动守护。保留本机配置，尤其是 `RepoRoot`、`Workspace`、端口、`AutoStart` 和 `DesktopCommanderAutoStart`。首次运行未配置时，两个自动启动选项均为关闭。启动服务前请检查工作区和授权范围，已有配置的选项保持原值。主题单独保存在 `appearance.txt`，默认跟随系统。登录启动只切换已有计划任务。
+原有入口为 `gemlatch-tray.ps1`，与 `TrayMenu.cs`、`probe.ps1`、`render-icons.ps1`、`notifications.ps1` 放在一起。实际启动会按现有 `config.json` 执行自动守护。保留本机配置，尤其是 `RepoRoot`、`Workspace`、端口、`AutoStart` 和 `DesktopCommanderAutoStart`。首次运行未配置时，两个自动启动选项均为关闭。启动服务前请检查工作区和授权范围，已有配置的选项保持原值。主题单独保存在 `appearance.txt`，默认跟随系统。
+
+### 登录时启动托盘
+
+在新电脑上先手动运行一次托盘，选择“托盘设置 → 登录时启动托盘”。首次开启会为当前用户创建 `GemLatch Tray` 计划任务，按当前安装路径在登录时静默启动，使用普通权限，允许电池供电。关闭后保留任务，再开启会复用它。仅运行托盘不会自动注册任务。
+
+这个开关只控制托盘。网关和 ngrok 是否随托盘启动由 `AutoStart` 决定，Remote 由 `DesktopCommanderAutoStart` 决定。切换登录启动不会改写这些配置，也不会启停当前服务。
+
+显示“任务冲突”时，请在 Windows 任务计划程序检查是否有重复任务或同名任务指向其他安装目录。托盘不会覆盖这些任务。显示“点击重查”时，检查任务计划程序服务和当前用户权限，点击该项重新读取状态。
 
 - 网关检查设定端口的 `/health`。隧道检查 ngrok 本地会话及指向此端口的 HTTPS 映射。两者由原有启动和停止脚本一起管理。托盘左键单击在系统双击判定时间结束后打开菜单，右键立即打开相同菜单。双击时只执行原有动作，隧道在线时打开 ngrok 本地面板，其他情况打开项目目录。
 - Remote 独立启停。进程数包含 npx、启动器和工作进程。子进程的 `--desktop-commander-threadpool-launcher-pid` 与系统记录的父进程一致时，托盘只检查该子进程。最后一条设备状态必须是本次启动后、最近 12 分钟内的就绪或在线心跳，且该进程有活动的非回环 TCP 连接时，显示已连接。存在多个独立工作进程、仅有旧日志或信息不足时，显示连接待确认。这些都是本机信号，未主动调用外部服务。
